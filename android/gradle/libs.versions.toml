@@ -1,10 +1,10 @@
 # Versions verified on Google Maven and Maven Central on 2026-10-23.
 [versions]
-agp = "9.5.2"
+agp = "9.5.3"
 kotlin = "2.4.21"
 kotlinx-serialization-json = "1.13.0"
-junit-jupiter = "5.14.4"
-junit-platform-launcher = "1.14.4"
+junit-jupiter = "5.14.5"
+junit-platform-launcher = "1.14.5"
 
 # :app (app lane), checked on Google Maven and Maven Central on 2026-10-23.
 coreKtx = "1.19.1"
