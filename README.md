@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/GeiserX/radares-anunciados/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/radares-anunciados/ci.yml?style=flat-square&label=CI" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GeiserX/radares-anunciados?style=flat-square" alt="License"></a>
+  <a href="https://owndata.club/projects/radares-anunciados/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
 Radares Anunciados is an iPhone app that warns a driver before the speed radars announced in Spain: the DGT's fixed and section radars, its mobile-radar stretches, the weekly lists of local police and OpenStreetMap. It speaks the warning through the car's audio and posts it as a Time Sensitive notification, with the phone locked in a pocket and the app not opened that day.
