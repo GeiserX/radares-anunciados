@@ -67,16 +67,6 @@ Your location never leaves the phone; the only network request is the download o
 
 On Android the app uses Google Play services for location and activity recognition, the one Google dependency; there is no analytics, Firebase or Google Maps SDK, and the map uses OpenStreetMap tiles.
 
-## Releasing
-
-`.github/workflows/release.yml` archives and uploads to TestFlight on a `vX.Y.Z` tag that matches `MARKETING_VERSION` in `App/project.yml`. Before tagging, bump `CURRENT_PROJECT_VERSION` (every upload needs a higher one) and refresh the bundled feed with `scripts/update-snapshot.sh` if it is older than 30 days. The workflow needs:
-
-- Six repository secrets: `APPSTORE_ISSUER_ID`, `APPSTORE_KEY_ID`, `APPSTORE_PRIVATE_KEY` (an App Store Connect API key with App Manager access), `DIST_CERTIFICATE_P12` and `DIST_CERTIFICATE_PASSWORD` (the Apple Distribution certificate, base64), and `PROFILE_APP` (the provisioning profile, base64).
-- One App Store provisioning profile named exactly `Radares App Store` (App ID `io.github.geiserx.radares`).
-- The App ID must have the **Time Sensitive Notifications** and **CarPlay Driving Task** capabilities enabled before the profile is generated: `App/project.yml` writes `com.apple.developer.usernotifications.time-sensitive` and `com.apple.developer.carplay-driving-task` into the entitlements, and `xcodebuild archive` fails with "doesn't include the … capability" against a profile made without them. Regenerate and re-upload `PROFILE_APP` after enabling them, and again at every profile renewal.
-
-The Android app has its own workflow, `.github/workflows/android-release.yml`, started by an `android-vX.Y.Z` tag on main that matches `VERSION_NAME` in `android/gradle.properties`; `v*` tags never start it, and `android-v*` tags never start the TestFlight upload. It runs the tests, builds a signed APK and AAB, checks the signer against the fingerprint in `docs/ANDROID.md`, and attaches both to a GitHub release. It needs four repository secrets: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The bundled feed snapshot is shared with iOS and follows the same 30-day rule.
-
 ## Documentation
 
 - [Design](docs/DESIGN.md): the alert model, location strategy, surfaces, data and health checks
@@ -86,6 +76,27 @@ The Android app has its own workflow, `.github/workflows/android-release.yml`, s
 - [Android](docs/ANDROID.md): the Android app, how it detects a drive, builds and verifies a download
 - [Android Auto](docs/ANDROID-AUTO.md): the banner on the car screen, the car app and the Google Play rule
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
+
+### Releasing
+
+`.github/workflows/release.yml` archives and uploads to TestFlight on a `vX.Y.Z` tag that matches `MARKETING_VERSION` in `App/project.yml`. Before tagging, bump `CURRENT_PROJECT_VERSION` (every upload needs a higher one) and refresh the bundled feed with `scripts/update-snapshot.sh` if it is older than 30 days. The workflow needs:
+
+- Six repository secrets: `APPSTORE_ISSUER_ID`, `APPSTORE_KEY_ID`, `APPSTORE_PRIVATE_KEY` (an App Store Connect API key with App Manager access), `DIST_CERTIFICATE_P12` and `DIST_CERTIFICATE_PASSWORD` (the Apple Distribution certificate, base64), and `PROFILE_APP` (the provisioning profile, base64).
+- One App Store provisioning profile named exactly `Radares App Store` (App ID `io.github.geiserx.radares`).
+- The App ID must have the **Time Sensitive Notifications** and **CarPlay Driving Task** capabilities enabled before the profile is generated: `App/project.yml` writes `com.apple.developer.usernotifications.time-sensitive` and `com.apple.developer.carplay-driving-task` into the entitlements, and `xcodebuild archive` fails with "doesn't include the … capability" against a profile made without them. Regenerate and re-upload `PROFILE_APP` after enabling them, and again at every profile renewal.
+
+The Android app has its own workflow, `.github/workflows/android-release.yml`, started by an `android-vX.Y.Z` tag on main that matches `VERSION_NAME` in `android/gradle.properties`; `v*` tags never start it, and `android-v*` tags never start the TestFlight upload. It runs the tests, builds a signed APK and AAB, checks the signer against the fingerprint in `docs/ANDROID.md`, and attaches both to a GitHub release. It needs four repository secrets: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The bundled feed snapshot is shared with iOS and follows the same 30-day rule.
+
+## Useful tools & discounts
+
+If you want the same radar data at home, in Home Assistant or on your own server, these tools and discounts can help:
+
+- **[Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn)** — Home Assistant Green, a small box to run Home Assistant and the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) radar zones at home.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS with Docker to run the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) feed yourself; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 
