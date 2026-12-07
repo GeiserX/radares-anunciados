@@ -87,18 +87,16 @@ On Android the app uses Google Play services for location and activity recogniti
 
 The Android app has its own workflow, `.github/workflows/android-release.yml`, started by an `android-vX.Y.Z` tag on main that matches `VERSION_NAME` in `android/gradle.properties`; `v*` tags never start it, and `android-v*` tags never start the TestFlight upload. It runs the tests, builds a signed APK and AAB, checks the signer against the fingerprint in `docs/ANDROID.md`, and attaches both to a GitHub release. It needs four repository secrets: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. The bundled feed snapshot is shared with iOS and follows the same 30-day rule.
 
-## Support this project
+## Useful tools & discounts
 
-Some links below are referral links — using them supports this project at no extra cost to you.
+If you want the same radar data at home, in Home Assistant or on your own server, these tools and discounts can help:
 
-- Seeed's current referral promotions at [Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn) (code `z9chjIn`; they vary and are not always on): Home Assistant Green, to run Home Assistant and the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) radar zones at home.
-- [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB): up to 20% off your first 12+ month plan, for a Linux VPS with Docker to run the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) feed yourself.
+- **[Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn)** — Home Assistant Green, a small box to run Home Assistant and the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) radar zones at home.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS with Docker to run the [radares-anunciados-ha](https://github.com/GeiserX/radares-anunciados-ha) feed yourself; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
-Every GeiserX discount and way to help is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
-
-[CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that runs passive-income apps on hardware you already have. What it earns depends on your country, ISP and hardware. Its sign-up links are referral links that also support these projects.
-
-A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 
