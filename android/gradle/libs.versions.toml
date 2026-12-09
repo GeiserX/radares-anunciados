@@ -1,7 +1,7 @@
 # Versions verified on Google Maven and Maven Central on 2026-10-23.
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 kotlinx-serialization-json = "1.13.0"
 junit-jupiter = "5.14.5"
 junit-platform-launcher = "1.14.5"
@@ -10,7 +10,7 @@ junit-platform-launcher = "1.14.5"
 coreKtx = "1.19.1"
 lifecycle = "2.11.0"
 activityCompose = "1.13.0"
-composeBom = "2026.11.01"
+composeBom = "2026.12.00"
 workManager = "2.12.0"
 playServicesLocation = "21.4.0"
 carApp = "1.7.0"
