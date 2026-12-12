@@ -48,7 +48,7 @@
     <string name="onb_welcome_title">Avisos de radares publicados</string>
     <string name="onb_welcome_body">La app sabe sola cuándo vas en coche y te avisa con la voz y una notificación antes de cada radar publicado. No hay que tocar nada para conducir.</string>
     <string name="onb_location_title">Ubicación precisa</string>
-    <string name="onb_location_body">Hace falta tu posición precisa para medir la distancia a cada radar. No sale del teléfono.</string>
+    <string name="onb_location_body">Hace falta tu posición precisa para medir la distancia a cada radar. La app nunca la sube. Solo sale del teléfono si exportas el registro de eventos y lo compartes.</string>
     <string name="onb_background_title">Ubicación todo el tiempo</string>
     <string name="onb_background_body">Radares Anunciados recoge datos de ubicación para notar que vas en coche y avisarte de los radares publicados que tienes delante, incluso cuando la app está cerrada o no se está usando. La ubicación se queda en el teléfono y la app nunca la sube. El registro de eventos guarda dónde sonó cada aviso. Solo sale del teléfono si tú lo exportas y lo compartes. Para permitirlo, elige «%1$s» en los ajustes de ubicación de la app.</string>
     <string name="onb_notifications_title">Notificaciones</string>

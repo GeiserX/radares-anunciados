@@ -46,7 +46,7 @@
     <string name="onb_welcome_title">Warnings for published radars</string>
     <string name="onb_welcome_body">The app knows by itself when you are driving and warns you by voice and with a notification before every published radar. Nothing to touch to drive.</string>
     <string name="onb_location_title">Precise location</string>
-    <string name="onb_location_body">Your precise position is needed to measure the distance to each radar. It never leaves the phone.</string>
+    <string name="onb_location_body">Your precise position is needed to measure the distance to each radar. The app never uploads it. It leaves the phone only if you export the event log and share it.</string>
     <string name="onb_background_title">Location all the time</string>
     <string name="onb_background_body">Radares Anunciados collects location data to notice when you are driving and warn you about the published radars ahead, even when the app is closed or not in use. Location data stays on the phone, and the app never uploads it. The event log keeps where each warning fired. It leaves the phone only if you export and share it. To allow this, choose \"%1$s\" in the app\'s location settings.</string>
     <string name="onb_notifications_title">Notifications</string>

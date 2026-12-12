@@ -63,7 +63,7 @@ The app warns from published positions only. Spain's Reglamento General de Circu
 
 Sources and licences: DGT (CC BY 4.0), the local police weekly lists of León (ILEÓN, CC BY-NC 4.0) and Murcia (La Opinión de Murcia), and © OpenStreetMap contributors (ODbL 1.0); the database is under ODbL 1.0. Every radar keeps its source's attribution, and the app shows them on its sources screen. See [NOTICE](NOTICE).
 
-Your location never leaves the phone; the only network request is the download of the public radar list. Details in [PRIVACY.md](PRIVACY.md).
+The app never uploads your location. Alert positions leave the phone only if you export the event log and share it. The network requests are the download of the public radar list and, on Android, the map tiles. Details in [PRIVACY.md](PRIVACY.md).
 
 On Android the app uses Google Play services for location and activity recognition, the one Google dependency; there is no analytics, Firebase or Google Maps SDK, and the map uses OpenStreetMap tiles.
 
