@@ -48,7 +48,7 @@
     <string name="onb_location_title">Precise location</string>
     <string name="onb_location_body">Your precise position is needed to measure the distance to each radar. It never leaves the phone.</string>
     <string name="onb_background_title">Location all the time</string>
-    <string name="onb_background_body">To warn with the phone in your pocket, Android asks you to choose \"%1$s\" in the app\'s location settings.</string>
+    <string name="onb_background_body">Radares Anunciados collects location data to notice when you are driving and warn you about the published radars ahead, even when the app is closed or not in use. Location data is used only on the phone: the app never uploads it. To allow this, choose \"%1$s\" in the app\'s location settings.</string>
     <string name="onb_notifications_title">Notifications</string>
     <string name="onb_notifications_body">Every warning also shows as a pop-up notification, on the phone and on Android Auto.</string>
     <string name="onb_activity_title">Physical activity</string>
