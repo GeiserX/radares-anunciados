@@ -7,7 +7,7 @@ junit-jupiter = "5.14.5"
 junit-platform-launcher = "1.14.5"
 
 # :app (app lane), checked on Google Maven and Maven Central on 2026-10-23.
-coreKtx = "1.19.1"
+coreKtx = "1.20.0"
 lifecycle = "2.11.0"
 activityCompose = "1.13.0"
 composeBom = "2026.12.00"
