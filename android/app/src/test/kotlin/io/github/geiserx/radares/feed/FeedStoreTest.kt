@@ -100,4 +100,21 @@ class FeedStoreTest {
         assertTrue(repo.refreshIfNeeded(FeedRefreshPolicy.Trigger.MANUAL))
         assertEquals(1, calls)
     }
+
+    @Test
+    fun onlyAFailureThatMayPassAsksForARetryAndRetriesCountOnce() {
+        val files = FeedStore(dir)
+        files.copySnapshotIfNeeded({ snapshot.inputStream() }, { snapshotDate })
+        var error: Exception = IOException("no network")
+        val repo = FeedRepository(files, { throw error }, RecordingEvents(), clock = { Instant.parse("2027-02-01T10:00:00Z") })
+        val background = FeedRefreshPolicy.Trigger.BACKGROUND
+        assertEquals(RefreshResult.RETRY, repo.refreshIfDue(background))
+        assertEquals(RefreshResult.RETRY, repo.refreshIfDue(background, countFailure = false))
+        assertEquals(1, repo.meta().consecutiveFailures)
+        error = FeedHttpException(503)
+        assertEquals(RefreshResult.RETRY, repo.refreshIfDue(background))
+        error = FeedHttpException(404)
+        assertEquals(RefreshResult.FAILED, repo.refreshIfDue(background))
+        assertNotNull(files.load(), "the old feed stays")
+    }
 }

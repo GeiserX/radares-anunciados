@@ -187,38 +187,54 @@ extension JSONDecoder {
     }
 }
 
-/// The decoded feed every lane reads: the drive loop builds its `AlertEngine` from `CurrentFeed.shared.store`, the
-/// map and the sources screen read it too. Loaded once per process from `feed.geojson` (design 3.3 step 4), swapped
-/// in place after a validated download; a drive keeps the store it started with until it asks again.
+/// The decoded feed every lane reads: the drive loop builds its `AlertEngine` from `CurrentFeed.shared.current`, the
+/// map and the sources screen read it too. Loaded from `feed.geojson` (design 3.3 step 4), swapped in place after a
+/// validated download; a drive notices the new `generation` on its next fix.
 public final class CurrentFeed: Sendable {
     public static let shared = CurrentFeed()
 
+    /// The feed and the sidecar as one value. `generation` moves with every change of either.
+    public struct Snapshot: Sendable {
+        public var store: RadarStore?
+        public var roads: RoadGeometry?
+        public var generation = 0
+    }
+
     private struct State {
-        var store: RadarStore?
-        var roads: RoadGeometry?
+        var current = Snapshot()
         var loading: Task<RadarStore?, Never>?
+        /// The store stands in for a feed.geojson that could not be read just now: the next caller tries the file again.
+        var provisional = false
     }
 
     private let state = Mutex(State())
-    private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "feed")
+    private static let logger = Logger(subsystem: "io.github.geiserx.radares", category: "feed")
 
-    private init() {}
+    /// The app uses `shared`; a test makes its own.
+    init() {}
+
+    public var current: Snapshot { state.withLock { $0.current } }
 
     /// The store as loaded now; nil before the first load finishes or when there is no feed at all.
-    public var store: RadarStore? { state.withLock { $0.store } }
+    public var store: RadarStore? { current.store }
 
-    /// The road sidecar as loaded now (with the feed, by `loadIfNeeded`); nil without one. The drive loop hands it to
-    /// the engine; a radar with no entry, or no sidecar at all, runs the straight-line rules.
-    public var roads: RoadGeometry? { state.withLock { $0.roads } }
+    /// The road sidecar as loaded now (with the feed, by `loadIfNeeded`); nil without one. A radar with no entry, or no
+    /// sidecar at all, runs the straight-line rules.
+    public var roads: RoadGeometry? { current.roads }
 
-    /// Copies the bundled snapshot when needed, then decodes feed.geojson off the main thread. Safe to call from
-    /// anywhere and any number of times: one load per process, later callers await the same one.
+    /// Copies the bundled snapshot when needed, then decodes the feed off the main thread. Safe to call from anywhere
+    /// and any number of times: callers share one load, and a good one is kept. A load that found nothing usable is
+    /// forgotten, so the next caller tries again.
     @discardableResult
     public func loadIfNeeded() async -> RadarStore? {
         let task: Task<RadarStore?, Never> = state.withLock { state in
             if let loading = state.loading { return loading }
             let loading = Task.detached(priority: .utility) { () -> RadarStore? in
                 Self.load()
+                return self.state.withLock { state in
+                    if state.current.store == nil || state.provisional { state.loading = nil }
+                    return state.current.store
+                }
             }
             state.loading = loading
             return loading
@@ -226,69 +242,133 @@ public final class CurrentFeed: Sendable {
         return await task.value
     }
 
-    /// After a validated download: the new radars replace the old ones for every reader that asks from now on.
+    /// After a validated download: the new radars replace the old ones for every reader, a running drive included.
     public func install(_ store: RadarStore) {
         state.withLock { state in
-            state.store = store
+            state.current.store = store
+            state.current.generation += 1
+            state.provisional = false
             state.loading = Task { store }
         }
     }
 
-    /// After a validated sidecar download: used by every engine built from now on.
+    /// After a validated sidecar download.
     public func install(roads: RoadGeometry) {
-        state.withLock { $0.roads = roads }
+        state.withLock { state in
+            state.current.roads = roads
+            state.current.generation += 1
+        }
     }
 
     /// roads.json from disk, copying the bundled snapshot first when there is none. Never blocks the feed.
     private static func loadRoads() {
+        guard shared.roads == nil else { return }
         let files = FileStore.shared
         files.copyRoadsSnapshotIfNeeded()
         guard let data = try? Data(contentsOf: AppPaths.roads) else { return }
         do {
             let roads = try RoadGeometry(data: data)
             shared.state.withLock { state in
-                if state.roads == nil { state.roads = roads }
+                guard state.current.roads == nil else { return }
+                state.current.roads = roads
+                state.current.generation += 1
             }
-            Logger(subsystem: "io.github.geiserx.radares", category: "feed").info("roads loaded, \(roads.count) entries")
+            logger.info("roads loaded, \(roads.count) entries")
         } catch {
             AppLog.shared.post(.roadsFailed(error: "decode: \(error.localizedDescription)"))
         }
     }
 
-    private static func load() -> RadarStore? {
+    /// One place a feed can come from, in the order they are tried.
+    enum Source: Sendable, Hashable, CaseIterable {
+        case file
+        case backup
+        case bundle
+    }
+
+    /// The first source that decodes to at least one radar, and the errors of the ones before it. A source with no data
+    /// (missing, or locked before the first unlock) is passed over without an error.
+    static func firstUsable(_ read: (Source) -> Data?) -> (found: (source: Source, store: RadarStore)?, errors: [Source: String]) {
+        var errors: [Source: String] = [:]
+        for source in Source.allCases {
+            guard let data = read(source) else { continue }
+            do {
+                let store = try RadarStore.load(geojson: data)
+                if store.count > 0 { return ((source, store), errors) }
+                errors[source] = "no radars in it"
+            } catch {
+                errors[source] = error.localizedDescription
+            }
+        }
+        return (nil, errors)
+    }
+
+    private static func read(_ source: Source) -> Data? {
+        let url: URL? = switch source {
+        case .file: AppPaths.feed
+        case .backup: AppPaths.feedBackup
+        case .bundle: Bundle.main.url(forResource: FileStore.snapshotName, withExtension: "geojson")
+        }
+        return url.flatMap { try? Data(contentsOf: $0) }
+    }
+
+    /// Installs what a load found, unless a download that finished first already installed a newer store. `writeMeta` runs
+    /// under the same lock: a download installs its store before it writes its own meta, so its meta always lands last.
+    func installLoaded(_ store: RadarStore, provisional: Bool, writeMeta: () -> Void) -> Bool {
+        state.withLock { state in
+            guard state.current.store == nil || state.provisional else { return false }
+            state.provisional = provisional
+            state.current.store = store
+            state.current.generation += 1
+            writeMeta()
+            return true
+        }
+    }
+
+    /// The meta to store after a load from `source`; nil when the stored one still describes the feed. After a copy of
+    /// the snapshot or a broken file there is no ETag, so the next download gets a body and replaces the file. The age is
+    /// the snapshot's only when the snapshot is what was loaded: nobody knows how old a backup is, and without an age
+    /// every trigger refreshes.
+    static func metaAfterLoad(
+        _ stored: FeedMeta, source: Source, store: RadarStore, copied: Bool, fileBroken: Bool, snapshotDate: Date?
+    ) -> FeedMeta? {
+        guard copied || fileBroken || (stored.featureCount == 0 && source == .file) else { return nil }
+        var meta = stored
+        if copied || fileBroken {
+            let isSnapshot = source == .bundle || (copied && source == .file)
+            meta = FeedMeta(fetchedAt: isSnapshot ? snapshotDate : nil)
+            if fileBroken { (meta.lastError, meta.consecutiveFailures) = (stored.lastError, stored.consecutiveFailures) }
+        }
+        meta.featureCount = store.count
+        meta.countsByKind = store.countsByKind
+        return meta
+    }
+
+    /// The feed file, else its backup, else the bundled snapshot: old radars warn, no radars do not.
+    private static func load() {
         let files = FileStore.shared
         files.prepareFolder()
         loadRoads()
         let copied = files.copySnapshotIfNeeded()
-        let logger = Logger(subsystem: "io.github.geiserx.radares", category: "feed")
-        guard let data = try? Data(contentsOf: AppPaths.feed) else {
-            logger.error("no feed file")
-            return nil
+        let (found, errors) = firstUsable(read)
+        for (source, error) in errors {
+            logger.error("feed \(String(describing: source), privacy: .public): \(error, privacy: .public)")
+            AppLog.shared.post(.feedFailed(error: "decode \(source): \(error)"))
         }
-        do {
-            let store = try RadarStore.load(geojson: data)
-            // A download that finished first already installed a newer store and wrote its meta; keep both.
-            let installed = shared.state.withLock { state in
-                guard state.store == nil else { return false }
-                state.store = store
-                return true
-            }
-            var meta = files.readMeta()
-            if installed, copied || meta.featureCount == 0 {
-                // A fresh install: the feed's age is the snapshot's, and no ETag, so the first download gets a body.
-                if copied {
-                    meta = FeedMeta(fetchedAt: files.snapshotDate)
-                }
-                meta.featureCount = store.count
-                meta.countsByKind = store.countsByKind
-                files.writeMeta(meta)
-            }
-            logger.info("feed loaded, \(store.count) radars")
-            return store
-        } catch {
-            logger.error("feed decode: \(error.localizedDescription, privacy: .public)")
-            AppLog.shared.post(.feedFailed(error: "decode: \(error.localizedDescription)"))
-            return nil
+        guard let found else {
+            logger.error("no usable feed")
+            return
         }
+        // The file is broken (it has an error), or only out of reach for now.
+        let fileBroken = errors[.file] != nil
+        let installed = shared.installLoaded(found.store, provisional: found.source != .file && !fileBroken) {
+            let meta = metaAfterLoad(
+                files.readMeta(), source: found.source, store: found.store,
+                copied: copied, fileBroken: fileBroken, snapshotDate: files.snapshotDate
+            )
+            if let meta { files.writeMeta(meta) }
+        }
+        guard installed else { return }
+        logger.info("feed loaded from \(String(describing: found.source), privacy: .public), \(found.store.count) radars")
     }
 }

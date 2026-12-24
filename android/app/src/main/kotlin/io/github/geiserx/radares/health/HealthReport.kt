@@ -111,7 +111,7 @@ private fun fence(i: HealthInputs, t: Text): HealthRow {
     val title = t("Valla de aparcamiento", "Parked fence")
     return when (val r = i.fenceResult) {
         null -> HealthRow(HealthIds.FENCE, HealthStatus.AMBER, title,
-            t("Sin valla todavía: se pone al acabar el primer viaje", "No fence yet: it is set when the first drive ends"))
+            t("Sin valla todavía: se pone con la primera posición precisa", "No fence yet: it is set at the first precise position"))
         "ok" -> HealthRow(HealthIds.FENCE, HealthStatus.OK, title, t("Valla registrada", "Fence registered"))
         else -> HealthRow(HealthIds.FENCE, HealthStatus.RED, title, t("La valla falló: $r", "The fence failed: $r"), HealthAction.OPEN_SETTINGS)
     }

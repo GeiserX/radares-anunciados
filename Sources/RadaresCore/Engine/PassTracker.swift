@@ -39,6 +39,12 @@ public struct PassTracker: Sendable {
         }
     }
 
+    /// True when the last fire was for the opposite flow: a full warning for the monitored flow may still fire, in this
+    /// pass (the road turned out to run the other way) or on the return trip inside the cooldown.
+    public func firedOpposite(_ id: String) -> Bool {
+        ledger.entry(for: id)?.opposite == true
+    }
+
     public mutating func arm(_ id: String) {
         armed.insert(id)
     }
@@ -48,10 +54,16 @@ public struct PassTracker: Sendable {
     }
 
     /// `held`: a `.visual` fire for a car off the radar's road, upgradable once. `hidden`: the opposite flow of a
-    /// high-confidence bearing, nothing shown. Both are written only when true, so the ledger stays 0.1.3's shape.
-    public mutating func fire(_ id: String, level: Level, held: Bool = false, hidden: Bool = false, now: Date) {
+    /// high-confidence bearing, nothing shown. `opposite`: for the other flow, shown or hidden. `paced`: `.visual` only
+    /// because another sentence was just spoken. All are written only when true, so the ledger stays 0.1.3's shape.
+    public mutating func fire(
+        _ id: String, level: Level, held: Bool = false, hidden: Bool = false, opposite: Bool = false, paced: Bool = false, now: Date
+    ) {
         armed.remove(id)
-        ledger.upsert(PassLedger.Entry(id: id, firedAt: now, level: level, held: held ? true : nil, hidden: hidden ? true : nil))
+        ledger.upsert(PassLedger.Entry(
+            id: id, firedAt: now, level: level, held: held ? true : nil, hidden: hidden ? true : nil,
+            opposite: opposite ? true : nil, paced: paced ? true : nil
+        ))
     }
 
     /// True when a held `.visual` fire may still become `.full`: held, not passed. False after the one upgrade.
@@ -60,11 +72,25 @@ public struct PassTracker: Sendable {
         return entry.level == .visual && entry.held == true && entry.passedAt == nil
     }
 
-    /// The one upgrade of a held fire: `.full`, no longer held. The fire time (and so the cooldown) is unchanged.
+    /// True when a fire demoted by the pacing gap may still be spoken: paced, not passed. False after the one upgrade.
+    public func canUpgradePaced(_ id: String) -> Bool {
+        guard let entry = ledger.entry(for: id) else { return false }
+        return entry.level == .visual && entry.paced == true && entry.passedAt == nil
+    }
+
+    /// The one upgrade of a held or paced fire: `.full`, neither any more. The fire time (and so the cooldown) is unchanged.
     public mutating func upgrade(_ id: String) {
-        guard var entry = ledger.entry(for: id), canUpgrade(id) else { return }
+        guard var entry = ledger.entry(for: id), canUpgrade(id) || canUpgradePaced(id) else { return }
         entry.level = .full
         entry.held = nil
+        entry.paced = nil
+        ledger.upsert(entry)
+    }
+
+    /// Another radar's sentence named this one ("y otro a 600"): it was heard, so the pacing upgrade is spent.
+    public mutating func clearPaced(_ id: String) {
+        guard var entry = ledger.entry(for: id), entry.paced == true else { return }
+        entry.paced = nil
         ledger.upsert(entry)
     }
 

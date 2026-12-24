@@ -57,7 +57,13 @@ class AppLog(file: File, private val inFront: () -> Boolean = { false }) : AppEv
     }
 
     override fun driveStarted(wake: Wake) = post(
-        LogEvent.DriveStarted(if (wake == Wake.SelfTest) DriveReason.Test else DriveReason.Wakeup(WakeSource.MONITOR)),
+        LogEvent.DriveStarted(
+            when (wake) {
+                Wake.SelfTest -> DriveReason.Test
+                Wake.Foreground -> DriveReason.Foreground
+                else -> DriveReason.Wakeup(WakeSource.MONITOR)
+            },
+        ),
     )
 
     override fun fix(fix: Fix) = post(LogEvent.FixRow(fix.speed, fix.horizontalAccuracy, fix.isStationary))

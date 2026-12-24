@@ -20,8 +20,12 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Avisos", isOn: $warningsEnabled)
-                    .onChange(of: warningsEnabled) { _, on in
-                        Task { await LocationCoordinator.shared.setWarningsEnabled(on) }
+                    .onChange(of: warningsEnabled) { _, _ in
+                        // The switch already stored it; the coordinator reads the same key.
+                        Task {
+                            await LocationCoordinator.shared.warningsSettingChanged()
+                            await model.reload()
+                        }
                     }
                 Toggle("Voz", isOn: $voiceEnabled)
                     .onChange(of: voiceEnabled) { _, on in
@@ -30,7 +34,10 @@ struct SettingsView: View {
                 Toggle("Pausar hoy", isOn: $pausedToday)
                     .onChange(of: pausedToday) { _, on in
                         guard pausedLoaded else { return }
-                        Task { await LocationCoordinator.shared.setPausedToday(on) }
+                        Task {
+                            await LocationCoordinator.shared.setPausedToday(on)
+                            await model.reload()
+                        }
                     }
             } footer: {
                 Text("Sin «Avisos» la app no se despierta ni usa el GPS. «Pausar hoy» ignora los despertares hasta mañana (en autobús o tren); «Probar aviso» sigue funcionando.")
@@ -42,8 +49,8 @@ struct SettingsView: View {
 
             Section("Datos") {
                 LabeledContent("Radares", value: model.meta.featureCount.formatted())
-                if let fetched = model.meta.fetchedAt {
-                    LabeledContent("Actualizados", value: fetched.formatted(.relative(presentation: .named)))
+                if let current = model.meta.currentAsOf {
+                    LabeledContent("Actualizados", value: current.formatted(.relative(presentation: .named)))
                 }
                 if let error = model.meta.lastError {
                     Text(error).font(.caption).foregroundStyle(.red)

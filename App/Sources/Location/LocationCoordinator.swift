@@ -6,12 +6,20 @@
 // re-takes it within the first second of every launch; the wake-ups; the motion gate; the drive session.
 // `bootstrap(launchedInBackground:)` runs from didFinishLaunching: the persisted drive sets the state at once, the
 // rest runs in `bootstrapTask`; a persisted drive resumes its loop, a background launch while idle starts the stream
-// first and then probes, a foreground launch waits for the user (under Always) or starts the drive from
-// the scene (the degraded While-Using mode, `foregroundDriveWanted`). The public controls wait for the bootstrap.
+// first and then probes, and a scene coming to the front probes (under Always) or starts the drive (the degraded
+// While-Using mode, `LocationRules.foregroundStart`). The public controls wait for the bootstrap.
+//
+// "Avisos" has one stored setting, `warningsEnabled`, on until the user turns it off. Whenever it is on and there is
+// a location permission the coordinator arms itself (`reconcileWarnings`: launch, foreground, a permission change);
+// `wantsAlways` only remembers that it did, so the next launch re-takes the session before asking anybody.
+//
+// The state moves before the first suspension of every transition, and is read again after each one: a wake-up or a tap
+// that lands in between wins over the rest of the older transition.
 //
 // What the app and surfaces lanes call: `startDrive(reason:)` (the UI, "Probar aviso"), `stopDrive()`,
-// `setWarningsEnabled(_:)` (onboarding after the Always grant, and the "Avisos" switch), `requestAuthorization()`
-// (onboarding screen 1), `noteSceneConnected()` (the launch reason when a scene is the first arrival),
+// `setWarningsEnabled(_:)` (onboarding, Estado) and `warningsSettingChanged()` (the "Avisos" switch),
+// `startForegroundDriveIfWanted()` (every scene that comes to the front, the phone's and CarPlay's),
+// `requestAuthorization()`, `noteSceneConnected()` (the launch reason when a scene is the first arrival),
 // `healthSnapshot()` (the Estado inputs this lane owns) and `stateChanges` (the UI's view of the state).
 
 import CoreLocation
@@ -47,12 +55,32 @@ public struct LocationHealth: Sendable, Hashable {
     public var motionAuthorization: HealthInputs.MotionAuthorization
     public var state: DriveState
     public var launchReason: LaunchReason
+    public var warningsEnabled: Bool
+    public var warningsPausedToday: Bool
+}
+
+/// What the coordinator takes from the system, so a test can drive the state machine without Core Location.
+struct LocationEnvironment: Sendable {
+    /// The defaults suite; nil is the app's own.
+    var suiteName: String?
+    /// False in a test: no service session, no monitor, no significant change.
+    var usesCoreLocation = true
+    var stream: @Sendable (@escaping @Sendable (StreamUpdate) async -> Void) async -> Void = { await DriveSession.stream($0) }
+    var activity: @Sendable (TimeInterval) async -> MotionSummary? = { await MotionGate().recentActivity(window: $0) }
+    /// Nil reads the wake-ups' location manager.
+    var authorization: (@Sendable () async -> HealthInputs.LocationAuthorization)?
+    var lastKnownFix: (@Sendable () async -> Fix?)?
+    var isForeground: @Sendable () async -> Bool = { await MainActor.run { UIApplication.shared.applicationState != .background } }
+    var retryDelay: @Sendable (Int) -> Duration = { LocationRules.retryDelay(attempt: $0) }
+    var refreshFeed: @Sendable () async -> Void = { await FeedRefresher.shared.refreshIfNeeded(trigger: .driveStart) }
 }
 
 public actor LocationCoordinator {
     public static let shared = LocationCoordinator()
 
-    /// UserDefaults: the user granted Always and wants warnings; the session is re-taken at every launch while set.
+    /// UserDefaults: the "Avisos" switch, the one setting. Absent means on.
+    public static let warningsEnabledKey = "warningsEnabled"
+    /// UserDefaults: the app armed itself; the session is re-taken at every launch while set. Never read as the setting.
     public static let wantsAlwaysKey = "wantsAlways"
     /// UserDefaults: "Pausar hoy" (design 3.5): until this date no wake-up starts a probe and opening the app starts
     /// nothing either; "Probar aviso" still starts a drive, the user asked for that one.
@@ -60,6 +88,8 @@ public actor LocationCoordinator {
     private static let fenceCenterKey = "fence.center"
     /// While paused and not stationary, the walking check runs at most this often.
     private static let pausedMotionCheckSeconds: Double = 30
+    /// A significant change on a launch iOS did not mark waits this long for a scene before it names the launch.
+    private static let launchReasonGraceSeconds: Double = 3
 
     public private(set) var state: DriveState = .idle
     public private(set) var wantsAlways: Bool
@@ -76,13 +106,22 @@ public actor LocationCoordinator {
     private nonisolated let stateContinuation: AsyncStream<DriveState>.Continuation
 
     private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "location")
-    private let defaults = UserDefaults.standard
+    private let environment: LocationEnvironment
+    private let defaults: UserDefaults
     private let motionGate = MotionGate()
     private let driveSession: DriveSession
     private var wakeUps: WakeUps?
     private var alwaysSession: CLServiceSession?
     private var diagnosticsTask: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
+    /// Moves with every start and stop of the stream: an update or an ending of an older one is ignored.
+    private var streamGeneration = 0
+    private var streamStartedAt = Date()
+    private var lastUpdateAt: Date?
+    /// Moves with every state change: how a transition sees, after a suspension, that another one overtook it.
+    private var stateEpoch = 0
+    /// Fills in the speed the platform did not give, for the probe, the pause rules and the engine alike.
+    private var speeds = SpeedEstimator()
     private var probe: Probe?
     private var launchState: LaunchState = .active
     private var launchedAt = Date()
@@ -93,30 +132,40 @@ public actor LocationCoordinator {
     private var lastFix: Fix?
     private var slowSince: Date?
     private var lastPausedMotionCheck: Date?
+    /// When the car of a paused drive came to rest: the start of the slow stretch, or the stationary fix.
+    private var restingSince: Date?
 
     private struct Probe {
         var startedAt: Date
+        /// Started by a scene (the app opened, CarPlay): it waits longer and does not end on a stationary fix.
+        var foreground: Bool
         var wake: WakeSource?
         var wakeAt: Date?
-        var fastFixes = 0
+        var deadline: Date
+        var detector = DrivingDetector()
         var maxSpeed: Double?
+        var moved = false
         var motion: Bool?
         var timeoutTask: Task<Void, Never>?
         var motionTask: Task<Void, Never>?
     }
 
-    private init() {
+    init(environment: LocationEnvironment = LocationEnvironment()) {
         (stateChanges, stateContinuation) = AsyncStream.makeStream(of: DriveState.self, bufferingPolicy: .bufferingNewest(1))
-        driveSession = DriveSession()
-        wantsAlways = defaults.bool(forKey: Self.wantsAlwaysKey)
+        self.environment = environment
+        let defaults = environment.suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        self.defaults = defaults
+        driveSession = DriveSession(suiteName: environment.suiteName)
+        let enabled = LocationRules.warningsEnabled(stored: defaults.object(forKey: Self.warningsEnabledKey))
+        wantsAlways = enabled && defaults.bool(forKey: Self.wantsAlwaysKey)
         if wantsAlways {
             // Design 3.2: the first statement of every launch. Nothing here waits for a scene, a view or the network.
-            alwaysSession = CLServiceSession(authorization: .always)
+            if environment.usesCoreLocation { alwaysSession = CLServiceSession(authorization: .always) }
             sessionTaken = true
             AppLog.shared.post(.sessionTaken)
             logger.info("Always session re-taken at launch")
         } else {
-            logger.info("no Always session: wantsAlways is off")
+            logger.info("no Always session yet: warnings \(enabled ? "on, not armed before" : "off", privacy: .public)")
         }
     }
 
@@ -157,8 +206,9 @@ public actor LocationCoordinator {
         }
         self.wakeUps = wakeUps
         if wantsAlways {
-            // A launch the user made gets significant change's cached position first; that is not movement.
-            await wakeUps.start(fenceCenter: loadFenceCenter(), expectCachedDelivery: !launchedInBackground)
+            await startWakeUps(expectCachedDelivery: !launchedInBackground)
+        } else {
+            await reconcileWarnings()
         }
         logger.info("bootstrap: launch state \(self.launchState.rawValue, privacy: .public), wantsAlways \(self.wantsAlways, privacy: .public)")
 
@@ -172,9 +222,23 @@ public actor LocationCoordinator {
         } else if saved == nil, launchedInBackground, !pausedToday {
             // Launched in the background for a location event while idle: probe, stream first (design 3.1, 3.3).
             await beginProbe(wake: nil, at: launchedAt)
+        } else {
+            await replaceSpentFence()
         }
         // `-StartDriveForTest 1` (scripts/sim-drive.sh) is the app lane's: it starts the drive when the scene
         // becomes active.
+    }
+
+    /// A fence that already fired never fires again. Its event may be the reason of this launch and still on its way, so
+    /// it is not armed over: a probe takes its place, and arms it where the phone is when it ends.
+    private func replaceSpentFence() async {
+        guard case .idle = state, wantsAlways, let wakeUps, await wakeUps.parkedFenceSpent, case .idle = state else { return }
+        logger.notice("the parked fence was already spent at launch")
+        if pausedToday {
+            await rearmFenceHere()
+        } else {
+            await beginProbe(wake: .monitor, at: Date())
+        }
     }
 
     /// The controls wait for the launch path, so a stop or a start cannot interleave with the resumed drive.
@@ -201,6 +265,7 @@ public actor LocationCoordinator {
             return
         case .paused(let since):
             await resumeDrive(since: since, at: Date())
+            healStream()
         case .probing:
             let wakeAt = probe?.wakeAt
             endProbe(result: .driving)
@@ -218,47 +283,98 @@ public actor LocationCoordinator {
             return
         case .probing:
             endProbe(result: .idle)
-            await goIdle(rearmAt: lastFix?.coordinate)
+            await goIdle()
         case .driving, .paused:
-            await endDrive()
-            await goIdle(rearmAt: lastFix?.coordinate)
+            await finishDrive()
         }
     }
 
-    /// The "Avisos" switch (design 7): on takes the Always session (foreground) and arms the wake-ups; off
-    /// invalidates the session, stops significant change, removes the fence and ends a drive in progress.
+    /// The "Avisos" setting, as stored.
+    public var warningsEnabled: Bool {
+        LocationRules.warningsEnabled(stored: defaults.object(forKey: Self.warningsEnabledKey))
+    }
+
+    /// Stores the "Avisos" setting and applies it.
     public func setWarningsEnabled(_ on: Bool) async {
+        defaults.set(on, forKey: Self.warningsEnabledKey)
+        await warningsSettingChanged()
+    }
+
+    /// The "Avisos" switch (design 7) was stored: on takes the Always session (foreground) and arms the wake-ups; off
+    /// invalidates the session, stops significant change, removes the fence and ends a drive in progress. Reads the
+    /// setting instead of taking it, so two quick taps end in the last one whatever order their tasks run in.
+    public func warningsSettingChanged() async {
         await awaitBootstrap()
-        wantsAlways = on
-        defaults.set(on, forKey: Self.wantsAlwaysKey)
-        if on {
-            if alwaysSession == nil {
+        if warningsEnabled {
+            await arm()
+            await startForegroundDriveIfWanted()
+        } else {
+            await disarm()
+        }
+    }
+
+    /// Arms the app when it may be and is not: a permission granted in Ajustes, an install that never finished the
+    /// introduction, a launch whose start was cut short.
+    private func reconcileWarnings() async {
+        let authorization = await authorization()
+        guard LocationRules.shouldArm(warningsEnabled: warningsEnabled, authorization: authorization) else { return }
+        if wantsAlways, sessionTaken, await wakeUps?.slcStarted ?? true { return }
+        guard warningsEnabled else { return }
+        logger.notice("warnings are on and nothing was armed: arming")
+        await arm()
+    }
+
+    private func arm() async {
+        wantsAlways = true
+        defaults.set(true, forKey: Self.wantsAlwaysKey)
+        if !sessionTaken {
+            if environment.usesCoreLocation {
                 let session = CLServiceSession(authorization: .always)
                 alwaysSession = session
-                sessionTaken = true
-                AppLog.shared.post(.sessionTaken)
                 watchDiagnostics(session)
-                logger.info("Always session taken")
             }
-            // Switched on from the foreground: the first delivery is the cached position, not a wake.
-            await wakeUps?.start(fenceCenter: loadFenceCenter(), expectCachedDelivery: true)
-        } else {
-            switch state {
-            case .idle: break
-            case .probing: endProbe(result: .idle)
-            case .driving, .paused: await endDrive()
-            }
-            setState(.idle)
-            stopStream()
-            diagnosticsTask?.cancel()
-            diagnosticsTask = nil
-            alwaysSession?.invalidate()
-            alwaysSession = nil
-            sessionTaken = false
-            sessionDiagnostics = HealthInputs.SessionDiagnostics()
-            await wakeUps?.stop()
-            logger.info("warnings off: session invalidated, wake-ups stopped")
+            sessionTaken = true
+            AppLog.shared.post(.sessionTaken)
+            logger.info("Always session taken")
         }
+        await startWakeUps(expectCachedDelivery: true)
+        // Switched off while the wake-ups were starting: the switch wins.
+        if !warningsEnabled { await disarm() }
+    }
+
+    private func disarm() async {
+        wantsAlways = false
+        defaults.set(false, forKey: Self.wantsAlwaysKey)
+        if case .probing = state { endProbe(result: .idle) }
+        let wasDriving = state.isDriveOn
+        setState(.idle)
+        stopStream()
+        diagnosticsTask?.cancel()
+        diagnosticsTask = nil
+        alwaysSession?.invalidate()
+        alwaysSession = nil
+        sessionTaken = false
+        sessionDiagnostics = HealthInputs.SessionDiagnostics()
+        if wasDriving {
+            AppLog.shared.post(await driveSession.end())
+        } else {
+            await driveSession.releaseBackgroundActivity()
+        }
+        guard !wantsAlways else { return }
+        await wakeUps?.stop()
+        logger.info("warnings off: session invalidated, wake-ups stopped")
+        if warningsEnabled, wantsAlways { await startWakeUps(expectCachedDelivery: true) }
+    }
+
+    private func startWakeUps(expectCachedDelivery: Bool) async {
+        guard environment.usesCoreLocation else { return }
+        await wakeUps?.start(fenceCenter: loadFenceCenter(), expectCachedDelivery: expectCachedDelivery)
+    }
+
+    private func authorization() async -> HealthInputs.LocationAuthorization {
+        if let read = environment.authorization { return await read() }
+        guard let wakeUps else { return .notDetermined }
+        return Self.map(await wakeUps.authorizationStatus)
     }
 
     /// "Pausar hoy" is on: wake-ups are ignored until the stored date (the end of the day it was switched on).
@@ -279,6 +395,8 @@ public actor LocationCoordinator {
         } else {
             defaults.removeObject(forKey: Self.pausedUntilKey)
             logger.info("pause lifted")
+            // Also what arms a fence spent during the pause.
+            await startForegroundDriveIfWanted()
         }
     }
 
@@ -330,7 +448,9 @@ public actor LocationCoordinator {
             lastSlcDelivery: lastSlc,
             motionAuthorization: MotionGate.authorization,
             state: state,
-            launchReason: launchReason
+            launchReason: launchReason,
+            warningsEnabled: warningsEnabled,
+            warningsPausedToday: pausedToday
         )
     }
 
@@ -338,24 +458,38 @@ public actor LocationCoordinator {
         get async { await driveSession.snapshot }
     }
 
-    /// The degraded While-Using mode (design 3.4): the only start iOS allows is from the foreground, so opening the
-    /// app starts the drive. Never under Always (a foreground launch waits for the user), never while
-    /// warnings are off or "Pausar hoy" is on, never over a drive or a probe already running.
-    public func startForegroundDriveIfWanted() async {
+    /// A scene came to the front, the phone's or CarPlay's (`LocationRules.foregroundStart`): arm if needed, then probe
+    /// under Always, or drive under While Using. The background activity session is taken here, the only place iOS
+    /// honours it, also for a probe or a drive a wake-up had already started; and a stream that died is restarted.
+    /// `carPlay`: the car's scene connected, which also happens with the phone locked and the app in the background. Under
+    /// Always it probes there too, without that session, like a wake-up does; under While Using iOS allows no start.
+    public func startForegroundDriveIfWanted(carPlay: Bool = false) async {
         await awaitBootstrap()
-        var whenInUse = false
-        if let wakeUps {
-            whenInUse = await MainActor.run { wakeUps.authorizationStatus == .authorizedWhenInUse }
+        await reconcileWarnings()
+        let authorization = await authorization()
+        let foreground = await environment.isForeground()
+        guard foreground || (carPlay && authorization == .always) else { return }
+        switch LocationRules.foregroundStart(
+            authorization: authorization, warningsEnabled: warningsEnabled, pausedToday: pausedToday, state: state
+        ) {
+        case .drive:
+            logger.info("foreground start: While Using only, the scene starts the drive")
+            await startDrive(reason: .foreground)
+        case .probe:
+            logger.info("foreground start: probing")
+            await beginProbe(wake: nil, at: Date(), foreground: true, holdsActivity: foreground)
+        case .none:
+            guard state != .idle else { return }
+            if probe != nil {
+                probe?.foreground = true
+                extendProbe(by: Thresholds.probeForegroundSeconds)
+            }
+            healStream()
+            guard foreground else { return }
+            await driveSession.holdBackgroundActivity()
+            // It ended meanwhile: nothing would release the session.
+            if case .idle = state { await driveSession.releaseBackgroundActivity() }
         }
-        guard Self.foregroundDriveWanted(whenInUseOnly: whenInUse, wantsAlways: wantsAlways, pausedToday: pausedToday, state: state) else { return }
-        logger.info("foreground start: While Using only, the scene starts the drive")
-        await startDrive(reason: .foreground)
-    }
-
-    /// The rule of `startForegroundDriveIfWanted`, pure so it is tested.
-    nonisolated static func foregroundDriveWanted(whenInUseOnly: Bool, wantsAlways: Bool, pausedToday: Bool, state: DriveState) -> Bool {
-        guard whenInUseOnly, wantsAlways, !pausedToday else { return false }
-        return state == .idle
     }
 
     // MARK: Wake-ups (design 3.1, idle)
@@ -368,29 +502,42 @@ public actor LocationCoordinator {
     }
 
     private func significantChange(_ fix: Fix) async {
-        noteLaunchReason(.slc)
-        if lastFix == nil { lastFix = fix }
+        noteSignificantChangeLaunch()
+        noteFix(fix)
         await wake(source: .slc, flags: [], at: fix.timestamp)
     }
 
-    /// The cached position significant change delivers right after it starts on a user launch: the fence gets a
-    /// centre when it had none, and nothing else moves (no wake-up row, no probe, no launch reason).
-    private func initialFix(_ fix: Fix) async {
-        if lastFix == nil { lastFix = fix }
-        guard case .idle = state, let wakeUps else { return }
-        let fencePresent = await MainActor.run { wakeUps.parkedConditionPresent }
-        if !fencePresent {
-            await rearmFence(at: fix.coordinate)
-            logger.info("parked fence armed at the initial position")
-        }
+    /// The cached position significant change delivers right after it starts: the fence is armed there when it is
+    /// missing, spent, or was left where the phone no longer is; nothing else moves (no wake-up row, no probe, no
+    /// launch reason).
+    func initialFix(_ fix: Fix) async {
+        noteFix(fix)
+        guard !state.isDriveOn, wantsAlways, let wakeUps else { return }
+        let (present, spent, center) = await MainActor.run { (wakeUps.parkedConditionPresent, wakeUps.parkedFenceSpent, wakeUps.fenceCenter) }
+        // Opening the app probes at once, so a first install is already probing here: it gets its fence all the same. One
+        // that exists is moved only when idle; the end of the probe moves it anyway.
+        // `noteFix` kept the newer one of this fix and the last: a cached position never moves the fence back.
+        guard !state.isDriveOn, let here = LocationRules.initialFence(
+            newest: lastFix ?? fix, present: present, spent: spent, center: center, idle: state == .idle, now: Date()
+        ) else { return }
+        await rearmFence(at: here)
+        logger.info("parked fence armed at the initial position")
     }
 
-    private func wake(source: WakeSource, flags: [String], at date: Date) async {
+    private func noteFix(_ fix: Fix) {
+        if let lastFix, lastFix.timestamp >= fix.timestamp { return }
+        lastFix = fix
+    }
+
+    func wake(source: WakeSource, flags: [String], at date: Date) async {
         lastWakeSource = source
         switch state {
         case .idle:
+            guard wantsAlways else { return }
             if pausedToday {
                 AppLog.shared.post(.wakeup(source: source, flags: flags + ["pausedToday"]))
+                // The exit is used up all the same: without a new fence tomorrow's drive would have none.
+                await rearmFenceHere()
                 return
             }
             AppLog.shared.post(.wakeup(source: source, flags: flags))
@@ -400,76 +547,110 @@ public actor LocationCoordinator {
                 probe?.wake = source
                 probe?.wakeAt = date
             }
+            extendProbe(by: Thresholds.probeSeconds)
+            healStream()
             AppLog.shared.post(.wakeup(source: source, flags: flags + ["whileProbing"]))
         case .driving, .paused:
+            // The phone moved far enough to wake the app: a stream that has said nothing for a while is dead.
+            healStream()
             AppLog.shared.post(.wakeup(source: source, flags: flags + ["whileDriving"]))
         }
     }
 
-    private func authorizationChanged(_ status: CLAuthorizationStatus) {
+    /// A permission granted or widened in Ajustes arms the app without a visit to the switch.
+    private func authorizationChanged(_ status: CLAuthorizationStatus) async {
         logger.info("authorization now \(status.rawValue, privacy: .public)")
+        await awaitBootstrap()
+        await reconcileWarnings()
     }
 
     // MARK: Probe (design 3.1, probing)
 
-    private func beginProbe(wake: WakeSource?, at date: Date) async {
+    /// `foreground`: a scene started it, so it waits longer. `holdsActivity`: the app is in front, so the background
+    /// activity session can be taken; taken in the background iOS ignores it and the next real one would be skipped.
+    private func beginProbe(wake: WakeSource?, at date: Date, foreground: Bool = false, holdsActivity: Bool = false) async {
         guard case .idle = state else { return }
         setState(.probing)
-        var probe = Probe(startedAt: Date(), wake: wake, wakeAt: date)
+        let now = Date()
+        var probe = Probe(
+            startedAt: now, foreground: foreground, wake: wake, wakeAt: wake == nil && foreground ? nil : date,
+            deadline: now.addingTimeInterval(foreground ? Thresholds.probeForegroundSeconds : Thresholds.probeSeconds)
+        )
         // The stream first: it is what keeps a woken process alive. The gate runs beside it and only shortens.
         startStream()
+        let activity = environment.activity
         probe.motionTask = Task { [weak self] in
-            let result = await MotionGate().recentAutomotive(window: Thresholds.motionWindowSeconds)
+            let result = await activity(Thresholds.motionWindowSeconds)?.automotive
             guard !Task.isCancelled else { return }
             await self?.motionResult(result)
         }
         probe.timeoutTask = Task { [weak self] in
-            // A cancelled sleep throws; swallowing it would run the timeout on a probe that already ended.
-            do {
-                try await Task.sleep(for: .seconds(Thresholds.probeSeconds))
-            } catch {
-                return
+            // The deadline moves while the car does, so it is read again after every sleep.
+            while let deadline = await self?.probe?.deadline, deadline > Date() {
+                // A cancelled sleep throws; swallowing it would run the timeout on a probe that already ended.
+                do {
+                    try await Task.sleep(for: .seconds(deadline.timeIntervalSinceNow))
+                } catch {
+                    return
+                }
             }
+            guard !Task.isCancelled else { return }
             await self?.probeTimedOut()
         }
         self.probe = probe
-        logger.info("probe started, wake \(String(describing: wake), privacy: .public)")
+        logger.info("probe started, wake \(String(describing: wake), privacy: .public), foreground \(foreground, privacy: .public)")
+        if holdsActivity {
+            await driveSession.holdBackgroundActivity()
+            if case .idle = state { await driveSession.releaseBackgroundActivity() }
+        }
+    }
+
+    private func extendProbe(by seconds: Double) {
+        guard let current = probe else { return }
+        probe?.deadline = LocationRules.extendedDeadline(current.deadline, startedAt: current.startedAt, by: seconds, now: Date())
+    }
+
+    /// A wake-up names the drive; a probe the user started and no wake-up joined is a foreground start.
+    private func driveReason(of probe: Probe) -> DriveReason {
+        if let wake = probe.wake { return .wakeup(wake) }
+        return probe.foreground ? .foreground : .wakeup(lastWakeSource ?? .slc)
     }
 
     private func motionResult(_ automotive: Bool?) async {
         guard case .probing = state, probe != nil else { return }
         probe?.motion = automotive
         logger.info("motion gate: \(String(describing: automotive), privacy: .public)")
-        guard automotive == true else { return }
-        let wakeAt = probe?.wakeAt
-        let reason = DriveReason.wakeup(probe?.wake ?? lastWakeSource ?? .slc)
+        guard automotive == true, let current = probe else { return }
         endProbe(result: .driving)
-        await becomeDriving(reason: reason, wakeAt: wakeAt)
+        await becomeDriving(reason: driveReason(of: current), wakeAt: current.wakeAt)
     }
 
     private func probeTimedOut() async {
-        guard case .probing = state else { return }
+        guard case .probing = state, let probe, probe.deadline <= Date() else { return }
         endProbe(result: .timeout)
-        await goIdle(rearmAt: lastFix?.coordinate)
+        await goIdle()
     }
 
     private func probeFix(_ fix: Fix) async {
         guard var current = probe else { return }
+        let now = Date()
         if let speed = fix.speed {
             current.maxSpeed = max(current.maxSpeed ?? 0, speed)
-            current.fastFixes = speed >= Thresholds.driveSpeedMps ? current.fastFixes + 1 : 0
+            if speed >= Thresholds.probeMovingSpeedMps { current.moved = true }
         }
+        current.deadline = LocationRules.probeDeadline(current.deadline, startedAt: current.startedAt, speed: fix.speed, now: now)
+        let signal = current.detector.ingest(fix)
         probe = current
-        if fix.isStationary {
-            endProbe(result: .idle)
-            await goIdle(rearmAt: fix.coordinate)
+        if signal == .started {
+            endProbe(result: .driving)
+            await becomeDriving(reason: driveReason(of: current), wakeAt: current.wakeAt)
+            await driveSession.ingest(fix, paused: false)
             return
         }
-        guard current.fastFixes >= Thresholds.driveFixes else { return }
-        let reason = DriveReason.wakeup(current.wake ?? lastWakeSource ?? .slc)
-        endProbe(result: .driving)
-        await becomeDriving(reason: reason, wakeAt: current.wakeAt)
-        await driveSession.ingest(fix, paused: false)
+        if fix.isStationary, LocationRules.stationaryEndsProbe(foreground: current.foreground, moved: current.moved, startedAt: current.startedAt, now: now) {
+            endProbe(result: .idle)
+            await goIdle()
+        }
     }
 
     /// Logs the probe row and clears the probe; the caller moves the state.
@@ -494,14 +675,19 @@ public actor LocationCoordinator {
         slowSince = nil
         setState(.driving)
         startStream()
-        var whenInUseOnly = false
-        if let wakeUps {
-            whenInUseOnly = await MainActor.run { wakeUps.authorizationStatus == .authorizedWhenInUse }
+        let whenInUseOnly = await authorization() == .whenInUse
+        let foreground = await environment.isForeground()
+        guard state.isDriveOn else { return }
+        await driveSession.begin(reason: reason, wakeAt: wakeAt, backgroundActivity: whenInUseOnly || foreground)
+        guard state.isDriveOn else {
+            // Stopped while it was starting: that stop found no drive to end.
+            _ = await driveSession.end()
+            return
         }
-        await driveSession.begin(reason: reason, wakeAt: wakeAt, backgroundActivity: whenInUseOnly)
         AppLog.shared.post(.driveStarted(reason: reason))
         // Design 5.2: at every drive start, refresh if the feed is older than a day; never on the alert path.
-        Task { await FeedRefresher.shared.refreshIfNeeded(trigger: .driveStart) }
+        let refreshFeed = environment.refreshFeed
+        Task { await refreshFeed() }
     }
 
     private func drivingFix(_ fix: Fix) async {
@@ -522,6 +708,8 @@ public actor LocationCoordinator {
     }
 
     private func pause(at fix: Fix) async {
+        guard case .driving = state else { return }
+        restingSince = slowSince ?? fix.timestamp
         slowSince = nil
         lastPausedMotionCheck = nil
         setState(.paused(since: fix.timestamp))
@@ -536,9 +724,13 @@ public actor LocationCoordinator {
         if pausedFor >= Thresholds.pauseEndMinutes * 60 {
             // Over the limit: the drive is over; re-probe, motion gate first, so a car that parked twelve minutes
             // and left again is driving on its first fixes.
-            await endDrive()
             setState(.idle)
-            await beginProbe(wake: nil, at: fix.timestamp)
+            let epoch = stateEpoch
+            // The probe that follows needs the session: under While Using nothing else keeps the stream alive.
+            let held = await driveSession.backgroundActivityHeld
+            AppLog.shared.post(await driveSession.end(keepingBackgroundActivity: held))
+            guard epoch == stateEpoch else { return }
+            await beginProbe(wake: nil, at: fix.timestamp, foreground: held, holdsActivity: held)
             await probeFix(fix)
             return
         }
@@ -553,19 +745,20 @@ public actor LocationCoordinator {
         if let last = lastPausedMotionCheck, now.timeIntervalSince(last) < Self.pausedMotionCheckSeconds { return }
         lastPausedMotionCheck = now
         // Off the fix loop: a slow Core Motion query must not hold up the next update.
-        let gate = motionGate
+        let activity = environment.activity
         Task { [weak self] in
-            let motion = await gate.recentActivity(window: Thresholds.motionWindowSeconds)
-            await self?.walkingResult(motion, at: fix.coordinate, pausedSince: since)
+            let motion = await activity(Thresholds.motionWindowSeconds)
+            await self?.walkingResult(motion, pausedSince: since)
         }
     }
 
-    private func walkingResult(_ motion: MotionSummary?, at coordinate: Coordinate, pausedSince since: Date) async {
+    private func walkingResult(_ motion: MotionSummary?, pausedSince since: Date) async {
+        let whenInUseOnly = await authorization() == .whenInUse
+        // Read after the last suspension: a drive that resumed since the question is moving and stays.
         guard case .paused(let current) = state, current == since else { return }
-        guard let motion, motion.walking, !motion.automotive else { return }
-        logger.info("walking while paused, no automotive: drive end")
-        await endDrive()
-        await goIdle(rearmAt: coordinate)
+        guard LocationRules.walkingEndsDrive(motion, restingSince: restingSince ?? since, whenInUseOnly: whenInUseOnly) else { return }
+        logger.info("walking since the car came to rest: drive end")
+        await finishDrive()
     }
 
     private func resumeDrive(since: Date, at date: Date) async {
@@ -575,37 +768,82 @@ public actor LocationCoordinator {
         AppLog.shared.post(.driveResumed(pausedSeconds: date.timeIntervalSince(since)))
     }
 
-    private func endDrive() async {
-        let row = await driveSession.end()
-        AppLog.shared.post(row)
-    }
-
-    private func goIdle(rearmAt center: Coordinate?) async {
+    /// Idle first, so no late fix reaches a drive that is being closed; whatever starts while the end is written (a
+    /// wake-up, a tap) is a new probe or drive and is left alone.
+    private func finishDrive() async {
         setState(.idle)
         stopStream()
-        if let center {
-            await rearmFence(at: center)
-        }
+        let epoch = stateEpoch
+        AppLog.shared.post(await driveSession.end())
+        guard epoch == stateEpoch else { return }
+        await rearmFenceHere()
+    }
+
+    /// The end of a probe that found no drive: the stream stops, the fence is armed where the phone is.
+    private func goIdle() async {
+        setState(.idle)
+        stopStream()
+        await driveSession.releaseBackgroundActivity()
+        await rearmFenceHere()
     }
 
     // MARK: The stream
 
+    /// One stream while probing or driving. `liveUpdates` can finish or throw (a permission change, a daemon restart);
+    /// the loop starts it again after a growing wait for as long as the state needs it.
     private func startStream() {
         guard streamTask == nil else { return }
+        streamGeneration += 1
+        let generation = streamGeneration
+        streamStartedAt = Date()
+        lastUpdateAt = nil
+        let source = environment.stream
+        let delay = environment.retryDelay
         streamTask = Task { [weak self] in
-            guard let self else { return }
-            await DriveSession.stream { update in
-                await self.handle(update)
+            var attempt = 0
+            while !Task.isCancelled {
+                let startedAt = Date()
+                await source { [weak self] update in
+                    await self?.handle(update, generation: generation)
+                }
+                guard !Task.isCancelled, await self?.streamEnded(generation) == true else { return }
+                attempt = Date().timeIntervalSince(startedAt) > Thresholds.streamRetryMaxSeconds ? 1 : attempt + 1
+                try? await Task.sleep(for: delay(attempt))
             }
         }
     }
 
+    /// The stream left on its own. True: start it again. False: nobody needs it, and the slot is free.
+    private func streamEnded(_ generation: Int) -> Bool {
+        guard generation == streamGeneration else { return false }
+        guard state != .idle else {
+            streamTask = nil
+            return false
+        }
+        logger.error("the stream ended while \(String(describing: self.state), privacy: .public): starting it again")
+        return true
+    }
+
     private func stopStream() {
+        streamGeneration += 1
         streamTask?.cancel()
         streamTask = nil
     }
 
-    private func handle(_ update: StreamUpdate) async {
+    /// Restarts a stream that is missing or silent for `streamStaleSeconds`; a live one is left alone.
+    private func healStream() {
+        guard state != .idle else { return }
+        if streamTask != nil {
+            guard LocationRules.streamIsStale(lastUpdateAt: lastUpdateAt, startedAt: streamStartedAt, now: Date()) else { return }
+            logger.notice("the stream is silent: restarting it")
+            stopStream()
+        }
+        startStream()
+    }
+
+    private func handle(_ update: StreamUpdate, generation: Int) async {
+        guard generation == streamGeneration else { return }
+        lastUpdateAt = Date()
         if update.flags != updateFlags {
             updateFlags = update.flags
             // No LogEvent row exists for live-update flags yet (frozen-file request in the lane PR); until it does
@@ -616,7 +854,8 @@ public actor LocationCoordinator {
         if launchedInBackground {
             noteLaunchReason(.liveUpdate)
         }
-        guard let fix = update.fix else { return }
+        guard let raw = update.fix else { return }
+        let fix = speeds.resolve(raw)
         lastFix = fix
         switch state {
         case .idle:
@@ -678,6 +917,7 @@ public actor LocationCoordinator {
         guard new != state else { return }
         logger.notice("state \(String(describing: self.state), privacy: .public) -> \(String(describing: new), privacy: .public)")
         state = new
+        stateEpoch += 1
         stateContinuation.yield(new)
     }
 
@@ -688,6 +928,35 @@ public actor LocationCoordinator {
         launchReason = reason
         AppLog.shared.post(.launch(reason: reason, state: launchState))
         logger.info("launch reason \(reason.rawValue, privacy: .public)")
+    }
+
+    /// iOS does not say why it launched the app, and the first significant change can beat the scene of a launch the user
+    /// made. The scene gets a moment to name it first, or Estado would count the launch as one iOS did on its own.
+    private func noteSignificantChangeLaunch() {
+        guard launchReason == .unknown else { return }
+        guard !launchedInBackground else { return noteLaunchReason(.slc) }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.launchReasonGraceSeconds))
+            await self?.noteLaunchReason(.slc)
+        }
+    }
+
+    /// Arms the fence at the newest recent position. With none it stays as it is: armed somewhere old it would fire at
+    /// once, and again after every probe; the next delivery, launch or foreground arms it (`initialFix`, `replaceSpentFence`).
+    private func rearmFenceHere() async {
+        var known: Fix?
+        if let read = environment.lastKnownFix {
+            known = await read()
+        } else {
+            known = await wakeUps?.lastKnownFix
+        }
+        guard let center = LocationRules.fencePosition([lastFix, known], now: Date()) else {
+            logger.notice("no recent position to arm the fence at")
+            return
+        }
+        guard wantsAlways else { return }
+        // Off this task: the stream's own task is cancelled by the time a fix ends a probe.
+        await Task { await self.rearmFence(at: center) }.value
     }
 
     private func rearmFence(at center: Coordinate) async {

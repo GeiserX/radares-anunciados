@@ -27,7 +27,8 @@ enum LaunchFlags {
 /// UserDefaults keys the app lane owns.
 enum SettingsKey {
     static let onboardingDone = "onboardingDone"
-    static let warningsEnabled = "warningsEnabled"
+    /// The coordinator owns the setting; the switch in Ajustes writes the same key.
+    static let warningsEnabled = LocationCoordinator.warningsEnabledKey
 }
 
 @MainActor
@@ -45,6 +46,7 @@ final class AppModel {
     private(set) var selfTestRunning = false
     /// The engine's view while a drive is on (design 4.4: the next-radar card reads it); nil when idle.
     private(set) var driveSnapshot: DriveSnapshot?
+    private(set) var driveState: DriveState = .idle
     var showOnboarding = !UserDefaults.standard.bool(forKey: SettingsKey.onboardingDone)
     var selectedTab = LaunchFlags.initialTab.flatMap(Tab.init(rawValue:)) ?? .estado
 
@@ -64,12 +66,11 @@ final class AppModel {
 
     private init() {}
 
-    /// The worst row of Estado, for the strip above the map.
-    var overall: HealthItem.Status {
-        if report.contains(where: { $0.status == .fail }) { return .fail }
-        if report.contains(where: { $0.status == .warn }) { return .warn }
-        return .ok
-    }
+    /// The worst row of Estado, for the strip above the map; nil until the first report is in.
+    var overall: HealthItem.Status? { overallStatus(report) }
+
+    /// The row that says no warning will come (switched off, paused, not armed); nil while the app is armed.
+    var warningsOff: HealthItem? { warningsOffRow(report, locale: .autoupdatingCurrent) }
 
     /// Re-reads the feed, the health inputs and the log.
     func reload() async {
@@ -88,7 +89,12 @@ final class AppModel {
 
     /// The engine's snapshot, cheap enough for the map to poll while it is on screen.
     func refreshDriveSnapshot() async {
-        driveSnapshot = await LocationCoordinator.shared.snapshot
+        let snapshot = await LocationCoordinator.shared.snapshot
+        if snapshot != driveSnapshot { driveSnapshot = snapshot }
+        let state = await LocationCoordinator.shared.state
+        if state != driveState { driveState = state }
+        // A feed downloaded meanwhile (at drive start, by the background task) reaches the map without a reload.
+        if let current = CurrentFeed.shared.store, current !== store { store = current }
     }
 
     /// "Actualizar ahora".
@@ -100,7 +106,7 @@ final class AppModel {
     }
 
     /// Every time the scene becomes active: the foreground refresh (design 5.2), the test drive argument once, and
-    /// the drive itself under While Using only (design 3.4: the foreground is the one start iOS allows there).
+    /// the probe or the drive the coordinator starts from a scene (design 3.4).
     func didBecomeActive() async {
         // A scene is up: this launch was the user's (design 3.3, step 5), unless an event already named it.
         await LocationCoordinator.shared.noteSceneConnected()
@@ -146,6 +152,16 @@ final class AppModel {
             Task { await refreshFeed() }
         case .openOnboarding:
             showOnboarding = true
+        case .enableWarnings:
+            Task {
+                await LocationCoordinator.shared.setWarningsEnabled(true)
+                await reload()
+            }
+        case .resumeWarnings:
+            Task {
+                await LocationCoordinator.shared.setPausedToday(false)
+                await reload()
+            }
         }
     }
 }

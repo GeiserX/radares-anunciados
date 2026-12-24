@@ -196,7 +196,6 @@ final class Permissions: NSObject, CLLocationManagerDelegate {
             // Later authorization changes never turn "Avisos" back on by themselves.
             guard !tookSession else { return }
             tookSession = true
-            UserDefaults.standard.set(true, forKey: SettingsKey.warningsEnabled)
             Task { await LocationCoordinator.shared.setWarningsEnabled(true) }
         }
     }

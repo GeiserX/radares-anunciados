@@ -10,12 +10,27 @@ import Foundation
 public func healthReport(_ i: HealthInputs, locale: Locale = Locale(identifier: "es_ES")) -> [HealthItem] {
     let l = HealthText(en: Phrasing.isEnglish(locale))
     return [
-        locationRow(i, l), sessionRow(i, l), launchesRow(i, l), fenceRow(i, l), slcRow(i, l), feedRow(i, l), refreshRow(i, l),
+        warningsRow(i, l), locationRow(i, l), sessionRow(i, l), launchesRow(i, l), fenceRow(i, l), slcRow(i, l), feedRow(i, l), refreshRow(i, l),
         notificationsRow(i, l), carPlayRow(i, l), motionRow(i, l), voiceRow(i, l), filesRow(i, l), lastDriveRow(i, l),
-    ]
+    ].compactMap { $0 }
+}
+
+/// The worst status of a report, nil for an empty one: a report nobody has collected yet proves nothing, so the screens
+/// must not paint it green.
+public func overallStatus(_ report: [HealthItem]) -> HealthItem.Status? {
+    if report.isEmpty { return nil }
+    if report.contains(where: { $0.status == .fail }) { return .fail }
+    return report.contains { $0.status == .warn } ? .warn : .ok
+}
+
+/// The row that says no warning will come, when that is so; nil while the app is armed, so a healthy phone keeps its
+/// rows. First in the report: whatever the other links say, without this one nothing warns.
+public func warningsOffRow(_ report: [HealthItem], locale: Locale) -> HealthItem? {
+    report.first { $0.title == HealthTitles.localized(HealthTitles.warnings, locale: locale) }
 }
 
 public enum HealthTitles {
+    public static let warnings = "Avisos"
     public static let location = "Ubicación"
     public static let session = "Sesión Siempre"
     public static let launches = "Arranques solos"
@@ -34,6 +49,7 @@ public enum HealthTitles {
     public static func localized(_ title: String, locale: Locale) -> String {
         guard Phrasing.isEnglish(locale) else { return title }
         switch title {
+        case warnings: return "Warnings"
         case location: return "Location"
         case session: return "Always session"
         case launches: return "Background launches"
@@ -73,6 +89,22 @@ private struct HealthText {
 
 private func days(_ from: Date?, _ now: Date) -> Double? {
     from.map { now.timeIntervalSince($0) / 86_400 }
+}
+
+private func warningsRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem? {
+    let t = l.title(HealthTitles.warnings)
+    if !i.warningsEnabled {
+        return HealthItem(status: .fail, title: t, detail: l("Avisos apagados: la app no avisa de nada", "Warnings are off: the app warns about nothing"), action: .enableWarnings)
+    }
+    if i.warningsPausedToday {
+        return HealthItem(status: .warn, title: t, detail: l("Avisos en pausa hasta mañana", "Warnings paused until tomorrow"), action: .resumeWarnings)
+    }
+    // Without the permission the Ubicación row already says why nothing is armed.
+    let permitted = i.locationAuthorization == .always || i.locationAuthorization == .whenInUse
+    if permitted, !i.sessionTaken, !i.slcStarted {
+        return HealthItem(status: .fail, title: t, detail: l("Avisos sin armar: la app no se despertará al conducir", "Warnings not armed: the app will not wake up when you drive"), action: .enableWarnings)
+    }
+    return nil
 }
 
 private func locationRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
@@ -161,7 +193,9 @@ private func feedRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
     guard let fetchedAt = i.feedFetchedAt else {
         return HealthItem(status: .fail, title: t, detail: l("Sin datos descargados", "No data downloaded"), action: .refreshFeed)
     }
-    let age = i.now.timeIntervalSince(fetchedAt) / 86_400
+    // A 304 says the stored radars are still the published ones, so the age counts from the last answer.
+    let currentAsOf = max(fetchedAt, i.feedCheckedAt ?? fetchedAt)
+    let age = i.now.timeIntervalSince(currentAsOf) / 86_400
     if age > Thresholds.feedStaleFailDays {
         return HealthItem(status: .fail, title: t, detail: l("Datos de hace \(Int(age)) días", "Data from \(Int(age)) days ago"), action: .refreshFeed)
     }
@@ -174,7 +208,7 @@ private func feedRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
     if age > Thresholds.feedStaleWarnDays {
         return HealthItem(status: .warn, title: t, detail: l("Datos de hace \(Int(age)) días", "Data from \(Int(age)) days ago"), action: .refreshFeed)
     }
-    return HealthItem(status: .ok, title: t, detail: l("\(i.feedFeatureCount) radares, \(l.age(fetchedAt, i.now))", "\(i.feedFeatureCount) radars, \(l.age(fetchedAt, i.now))"))
+    return HealthItem(status: .ok, title: t, detail: l("\(i.feedFeatureCount) radares, \(l.age(currentAsOf, i.now))", "\(i.feedFeatureCount) radars, \(l.age(currentAsOf, i.now))"))
 }
 
 private func refreshRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
@@ -203,10 +237,15 @@ private func notificationsRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem 
     if i.notificationAuthorization != .authorized {
         return HealthItem(status: .fail, title: t, detail: l("Notificaciones no autorizadas", "Notifications not allowed"), action: .openSettings)
     }
-    if i.timeSensitiveSetting == .disabled {
+    switch i.timeSensitiveSetting {
+    case .enabled:
+        return HealthItem(status: .ok, title: t, detail: l("Autorizadas, urgentes permitidas", "Allowed, Time Sensitive on"))
+    case .disabled:
         return HealthItem(status: .warn, title: t, detail: l("Notificaciones urgentes desactivadas", "Time Sensitive notifications off"), action: .openSettings)
+    case .notSupported:
+        // iOS has no such setting for this build: nothing to switch on, and a Focus will hold the banner back.
+        return HealthItem(status: .warn, title: t, detail: l("Autorizadas, pero sin urgentes: un modo de concentración puede ocultar el aviso", "Allowed, but not Time Sensitive: a Focus can hide the warning"))
     }
-    return HealthItem(status: .ok, title: t, detail: l("Autorizadas, urgentes permitidas", "Allowed, Time Sensitive on"))
 }
 
 /// Whether the warning's banner can reach the car screen. Never red: the voice and the phone's notification still

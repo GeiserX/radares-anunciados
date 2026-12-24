@@ -21,8 +21,17 @@ public struct PassLedger: Codable, Sendable, Hashable {
         /// Fired hidden: the opposite flow of a high-confidence bearing (design 2.4). Nothing was shown, and the pass is
         /// silent. Optional for the same reason.
         public var hidden: Bool?
+        /// Fired for the opposite flow (hidden or shown): it never spends the pass of the monitored flow, so the return
+        /// trip still gets its full warning. Optional for the same reason.
+        public var opposite: Bool?
+        /// Demoted to `.visual` only by the pacing gap, and not named in another radar's sentence: may be upgraded to
+        /// `.full` once the gap is over. Optional for the same reason.
+        public var paced: Bool?
 
-        public init(id: String, firedAt: Date, level: Level = .full, farthestMetres: Double = 0, passedAt: Date? = nil, held: Bool? = nil, hidden: Bool? = nil) {
+        public init(
+            id: String, firedAt: Date, level: Level = .full, farthestMetres: Double = 0, passedAt: Date? = nil,
+            held: Bool? = nil, hidden: Bool? = nil, opposite: Bool? = nil, paced: Bool? = nil
+        ) {
             self.id = id
             self.firedAt = firedAt
             self.level = level
@@ -30,6 +39,8 @@ public struct PassLedger: Codable, Sendable, Hashable {
             self.passedAt = passedAt
             self.held = held
             self.hidden = hidden
+            self.opposite = opposite
+            self.paced = paced
         }
 
         /// Both cooldown conditions hold: the minutes have gone by and the car has been far enough away.

@@ -33,9 +33,42 @@ final class FeedRefreshPolicyTests: XCTestCase {
         XCTAssertTrue(policy.shouldRefresh(meta: meta(ageHours: 25), now: t0, trigger: .driveStart))
     }
 
-    func testCheckedAtDoesNotCountAsFetched() {
+    /// A 304 says the stored body is still the published one: it counts from then, like a download.
+    func testANotModifiedAnswerCountsAsCurrent() {
         var m = meta(ageHours: 30)
-        m.checkedAt = t0
-        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart), "a 304 moves checkedAt, the body is still 30 h old")
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart))
+        m.confirm(at: t0.addingTimeInterval(-3600))
+        XCTAssertEqual(m.currentAsOf, t0.addingTimeInterval(-3600))
+        XCTAssertFalse(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart), "confirmed an hour ago")
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0.addingTimeInterval(5 * 3600), trigger: .foreground), "six hours after the check")
+    }
+
+    /// Older versions moved `checkedAt` on a failed attempt too. Their stored value has no marker and confirms nothing.
+    func testACheckStoredByAnOlderVersionIsNotAConfirmation() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let (fetched, checked) = (t0.addingTimeInterval(-8 * 86_400), t0.addingTimeInterval(-3600))
+        let json = """
+            {"fetchedAt":\(fetched.timeIntervalSince1970),"checkedAt":\(checked.timeIntervalSince1970),\
+            "featureCount":4500,"countsByKind":[],"consecutiveFailures":1}
+            """
+        var m = try decoder.decode(FeedMeta.self, from: Data(json.utf8))
+        XCTAssertEqual(m.checkedAt, checked)
+        XCTAssertEqual(m.currentAsOf, fetched)
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .foreground))
+
+        m.confirm(at: t0)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let stored = try decoder.decode(FeedMeta.self, from: encoder.encode(m))
+        XCTAssertEqual(stored.currentAsOf, t0, "the marker survives the file")
+    }
+
+    /// An answer about a body that is not on the phone confirms nothing.
+    func testACheckWithoutAStoredFeedIsNotCurrent() {
+        var m = FeedMeta()
+        m.confirm(at: t0)
+        XCTAssertNil(m.currentAsOf)
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart))
     }
 }

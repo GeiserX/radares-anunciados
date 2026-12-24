@@ -11,7 +11,10 @@ import io.github.geiserx.radares.FakeSpeaker
 import io.github.geiserx.radares.Fixtures
 import io.github.geiserx.radares.RecordingEvents
 import io.github.geiserx.radares.core.engine.AlertEngine
+import io.github.geiserx.radares.core.engine.AlertEvent
+import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.PassLedger
+import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.drive.DriveController
 import io.github.geiserx.radares.drive.Wake
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -20,6 +23,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
+import java.time.Instant
+import java.util.Locale
 
 class DispatcherTest {
 
@@ -101,5 +106,49 @@ class DispatcherTest {
         val (_, sinks, spoken) = events.alerts.single()
         assertEquals(listOf("notification" to true, "speech" to false), sinks.map { it.sink to it.ok })
         assertEquals(null, spoken, "the row never claims a sentence the voice did not say")
+    }
+
+    @Test
+    fun theEndOfTheDriveRemovesTheWarnings() {
+        val poster = FakePoster()
+        val content = DriveContent.watching(Instant.EPOCH, Locale.forLanguageTag("es-ES"))
+        AlertDispatcher(FakeSpeaker(), poster, RecordingEvents(), { 1 }, Locale.forLanguageTag("es-ES"))
+            .handle(AlertEvent(AlertEvent.Kind.DriveEnded, content = content), null)
+        assertEquals(1, poster.clears)
+    }
+
+    /** The feed drops a radar already warned about: its notification goes at once and nothing is said. */
+    @Test
+    fun aWarnedRadarTheNewFeedDroppedLosesItsNotification() {
+        val vector = Fixtures.vectors().single { it.name == "a2-120kmh-ne" }
+        val speaker = FakeSpeaker()
+        val poster = FakePoster()
+        var now = vector.fixes.first().timestamp
+        var saved = PassLedger()
+        val controller = DriveController(
+            clock = { now },
+            engineFactory = { AlertEngine(Fixtures.store, PassLedger(), locale = vector.locale) },
+            sink = AlertDispatcher(speaker, poster, RecordingEvents(), { 1 }, vector.locale),
+            events = RecordingEvents(),
+            ledgerSaver = { saved = it },
+            armFence = {},
+            stopService = {},
+            recentInVehicle = { true },
+            locale = vector.locale,
+        )
+        controller.onWake(Wake.InVehicle)
+        for (fix in vector.fixes) {
+            now = fix.timestamp
+            controller.onFix(fix)
+            if (poster.posted.isNotEmpty()) break
+        }
+        val warned = poster.posted.single().tag.substringBefore('#')
+        val said = speaker.spoken.toList()
+        controller.replaceStore(RadarStore(Fixtures.store.all))
+        assertEquals(emptyList<String>(), poster.removed, "still in the feed")
+        controller.replaceStore(RadarStore(emptyList()))
+        assertEquals(listOf(warned), poster.removed)
+        assertEquals(said, speaker.spoken)
+        assertTrue(saved.entry(warned)?.passedAt != null, "a relaunch does not open it again")
     }
 }

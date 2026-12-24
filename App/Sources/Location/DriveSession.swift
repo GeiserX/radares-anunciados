@@ -6,8 +6,8 @@
 // fix loop (an audio session activation never holds the next fix), the passed, stretch
 // and driveEnded log rows, the drive counters that end up in the driveEnded row, the pass ledger persisted on
 // warn, pass and drive end (never per fix), the drive state persisted in UserDefaults on every change so a relaunch
-// resumes the loop, and the CLBackgroundActivitySession of the degraded While-Using mode, rejoined at launch and
-// never invalidated from a launch path (design 3.1, 3.2, 3.4).
+// resumes the loop, and the CLBackgroundActivitySession of a drive the user started or opened the app during, rejoined
+// at launch and never invalidated from a launch path (design 3.1, 3.2, 3.4).
 //
 // The state machine (idle, probing, driving, paused) is the coordinator's; this actor only knows "a drive is on".
 
@@ -21,7 +21,7 @@ public struct PersistedDrive: Sendable, Codable, Hashable {
     public var startedAt: Date
     public var reason: DriveReason
     public var lastFix: Fix?
-    /// A `CLBackgroundActivitySession` was outstanding (While-Using mode): rejoin it at launch, never invalidate it there.
+    /// A `CLBackgroundActivitySession` was outstanding: rejoin it at launch, never invalidate it there.
     public var backgroundActivitySessionOutstanding: Bool
     public var pausedSince: Date?
     /// The wake-up that led to this drive, for `firstFixAfterWakeS` and `firstWarnAfterWakeM`.
@@ -104,11 +104,24 @@ public actor DriveSession {
     private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "drive")
     private let engineEnabled: Bool
     private let defaults: UserDefaults
+    private let makesBackgroundSessions: Bool
+    /// Where every event of the drive goes: the dispatcher; a test records them.
+    private let deliver: @Sendable (AlertEvent, Fix?) async -> Void
 
     public private(set) var persisted: PersistedDrive?
     private var engine: AlertEngine?
     private var engineLoad: Task<Void, Never>?
+    /// Counts drives, so an engine built for one that ended is not installed in the next.
+    private var driveNumber = 0
+    /// The `CurrentFeed` generation the engine has; another one means a download landed mid-drive.
+    private var engineFeed = 0
+    private var lastEngineLoadAt: Date?
+    private var resumedDrive = false
+    /// With no feed at all the engine is asked for again this often while driving.
+    private static let engineRetrySeconds: TimeInterval = 15
     private var backgroundSession: CLBackgroundActivitySession?
+    /// The session is held (or, in a test, would be).
+    public private(set) var backgroundActivityHeld = false
     /// The surfaces were told the drive started, once per process (a relaunch mid-drive tells them again).
     private var surfacesStarted = false
     /// Every surface call of the drive, in fix order, off the fix loop.
@@ -123,8 +136,13 @@ public actor DriveSession {
     private var metresSinceFirstFix: Double = 0
     private var firstWarnAfterWakeM: Double?
 
-    /// `suiteName` is for tests; the app uses the standard defaults.
-    public init(suiteName: String? = nil) {
+    /// `suiteName` and `deliver` are for tests; the app uses the standard defaults and the dispatcher.
+    init(
+        suiteName: String? = nil,
+        deliver: @escaping @Sendable (AlertEvent, Fix?) async -> Void = { await AlertDispatcher.shared.handle($0, at: $1) }
+    ) {
+        self.deliver = deliver
+        makesBackgroundSessions = suiteName == nil
         defaults = suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
         engineEnabled = !defaults.bool(forKey: Self.stateMachineOnlyArgument)
     }
@@ -146,11 +164,11 @@ public actor DriveSession {
                 if let l = update.location {
                     // One row per update, info level: the raw validity signals, so a drive log shows why a speed or
                     // a course came out nil (a negative accuracy is the platform's only validity flag).
-                    logger.info("update speed \(l.speed, format: .fixed(precision: 1), privacy: .public)±\(l.speedAccuracy, format: .fixed(precision: 1), privacy: .public) course \(l.course, format: .fixed(precision: 0), privacy: .public)±\(l.courseAccuracy, format: .fixed(precision: 0), privacy: .public) hacc \(l.horizontalAccuracy, format: .fixed(precision: 0), privacy: .public) stationary \(update.isStationary, privacy: .public)")
+                    logger.info("update speed \(l.speed, format: .fixed(precision: 1), privacy: .public)±\(l.speedAccuracy, format: .fixed(precision: 1), privacy: .public) course \(l.course, format: .fixed(precision: 0), privacy: .public)±\(l.courseAccuracy, format: .fixed(precision: 0), privacy: .public) hacc \(l.horizontalAccuracy, format: .fixed(precision: 0), privacy: .public) stationary \(update.stationary, privacy: .public)")
                 }
                 let reduced = StreamUpdate(
-                    fix: update.location.map { fix(from: $0, isStationary: update.isStationary) },
-                    isStationary: update.isStationary,
+                    fix: update.location.map { fix(from: $0, isStationary: update.stationary) },
+                    isStationary: update.stationary,
                     flags: flags(of: update),
                     receivedAt: Date()
                 )
@@ -200,19 +218,41 @@ public actor DriveSession {
 
     // MARK: Drive lifecycle
 
-    /// A new drive. `backgroundActivity` is the degraded While-Using mode: the session (the blue pill) is created
-    /// here, from a foreground start, and is what lets Core Location unsuspend and relaunch the app for this drive.
+    /// Takes the `CLBackgroundActivitySession`: what keeps the updates coming once the screen locks, and under While
+    /// Using the only thing that does (the blue pill). iOS honours it only when it is created in the foreground, so the
+    /// coordinator asks for it there: at a probe or a drive the user started, or when the app is opened mid-drive.
+    public func holdBackgroundActivity() {
+        guard !backgroundActivityHeld else { return }
+        backgroundActivityHeld = true
+        if makesBackgroundSessions { backgroundSession = CLBackgroundActivitySession() }
+        logger.info("background activity session created")
+        guard persisted != nil else { return }
+        persisted?.backgroundActivitySessionOutstanding = true
+        persisted?.save(to: defaults)
+    }
+
+    /// Nothing came of the probe that held the session. Never during a drive: `end` releases it there.
+    public func releaseBackgroundActivity() {
+        guard persisted == nil, backgroundActivityHeld else { return }
+        dropBackgroundSession()
+    }
+
+    private func dropBackgroundSession() {
+        backgroundSession?.invalidate()
+        backgroundSession = nil
+        backgroundActivityHeld = false
+    }
+
+    /// A new drive. `backgroundActivity` takes the background activity session for it; one held since the probe stays.
     public func begin(reason: DriveReason, wakeAt: Date?, backgroundActivity: Bool, now: Date = Date()) {
         resetCounters()
         surfacesStarted = false
-        if backgroundActivity, backgroundSession == nil {
-            backgroundSession = CLBackgroundActivitySession()
-            logger.info("background activity session created (While-Using mode)")
-        }
+        driveNumber += 1
+        if backgroundActivity { holdBackgroundActivity() }
         persisted = PersistedDrive(
             startedAt: now,
             reason: reason,
-            backgroundActivitySessionOutstanding: backgroundSession != nil,
+            backgroundActivitySessionOutstanding: backgroundActivityHeld,
             wakeAt: wakeAt
         )
         persisted?.save(to: defaults)
@@ -225,11 +265,9 @@ public actor DriveSession {
     public func resume(_ saved: PersistedDrive) {
         resetCounters()
         surfacesStarted = false
+        driveNumber += 1
         persisted = saved
-        if saved.backgroundActivitySessionOutstanding, backgroundSession == nil {
-            backgroundSession = CLBackgroundActivitySession()
-            logger.info("background activity session rejoined at launch")
-        }
+        if saved.backgroundActivitySessionOutstanding { holdBackgroundActivity() }
         loadEngine(resuming: true)
         logger.info("drive resumed from persisted state, paused \(saved.pausedSince != nil, privacy: .public)")
     }
@@ -264,13 +302,15 @@ public actor DriveSession {
             lastFixLoggedAt = now
             AppLog.shared.post(.fix(speedMps: fix.speed, horizontalAccuracy: fix.horizontalAccuracy, isStationary: fix.isStationary))
         }
-        guard !paused, let engine else { return [] }
+        guard !paused else { return [] }
+        let closed = refreshEngineFeed(now: now)
+        guard let engine else { return [] }
         if engineEnabled, !surfacesStarted {
             // The first fix of the drive in this process: the once-per-drive audio fallback takes its session here.
             surfacesStarted = true
             await surfaces.enqueue { await AlertDispatcher.shared.driveDidStart() }
         }
-        let events = engine.ingest(fix)
+        let events = closed + engine.ingest(fix)
         if !events.isEmpty {
             await dispatch(events, ledger: engine.ledger, at: fix)
         }
@@ -278,17 +318,15 @@ public actor DriveSession {
     }
 
     /// Drive end: engine.endDrive, flush the ledger, forget the persisted drive. Returns the driveEnded row. The
-    /// background activity session is invalidated here and only here: the drive is over, and
-    /// the user started it from the foreground, so nothing is lost that a launch path could have kept.
-    public func end(now: Date = Date()) async -> LogEvent {
+    /// background activity session is invalidated here, unless a probe follows at once and needs it to hear anything.
+    /// Everything of this drive is let go before the first suspension: a drive that begins while the surfaces take the
+    /// last events is a new one, and this end does not touch it. Never waits for a surface: a stuck voice must not hold
+    /// the state machine.
+    public func end(keepingBackgroundActivity: Bool = false, now: Date = Date()) async -> LogEvent {
         engineLoad?.cancel()
         engineLoad = nil
-        if let engine {
-            let events = engine.endDrive()
-            await dispatch(events, ledger: engine.ledger, at: nil, force: true)
-        }
-        // The drive end waits for the surfaces: the driveEnded row comes after the last sentence was handed over.
-        await surfaces.drain()
+        driveNumber += 1
+        let finished = engine
         let saved = persisted
         let firstFixAfterWakeS: Double? = if let wakeAt = saved?.wakeAt, let firstFixAt = saved?.firstFixAt {
             firstFixAt.timeIntervalSince(wakeAt)
@@ -302,13 +340,16 @@ public actor DriveSession {
             firstFixAfterWakeS: firstFixAfterWakeS,
             firstWarnAfterWakeM: saved?.wakeAt != nil ? firstWarnAfterWakeM : nil
         )
-        backgroundSession?.invalidate()
-        backgroundSession = nil
+        logger.info("drive ended: \(self.fixes, privacy: .public) fixes")
+        if !keepingBackgroundActivity { dropBackgroundSession() }
         engine = nil
         persisted = nil
         PersistedDrive.clear(from: defaults)
         resetCounters()
-        logger.info("drive ended: \(self.fixes, privacy: .public) fixes")
+        if let finished {
+            let events = finished.endDrive()
+            await dispatch(events, ledger: finished.ledger, at: nil, force: true)
+        }
         return row
     }
 
@@ -316,26 +357,49 @@ public actor DriveSession {
 
     private func loadEngine(resuming: Bool) {
         guard engineEnabled, engine == nil else { return }
+        lastEngineLoadAt = Date()
+        resumedDrive = resuming
+        let drive = driveNumber
         engineLoad = Task.detached(priority: .utility) { [weak self] in
             let built = await Self.buildEngine(resuming: resuming)
-            await self?.install(engine: built)
+            await self?.install(engine: built?.engine, feed: built?.feed ?? 0, drive: drive)
         }
     }
 
-    private func install(engine built: AlertEngine?) {
-        guard persisted != nil else { return }
+    private func install(engine built: sending AlertEngine?, feed: Int, drive: Int) {
+        guard persisted != nil, drive == driveNumber else { return }
         engine = built
+        engineFeed = feed
         engineLoad = nil
-        logger.info("alert engine ready: \(built != nil, privacy: .public)")
+        logger.info("alert engine ready: \(self.engine != nil, privacy: .public)")
+    }
+
+    /// Before each fix: a feed downloaded mid-drive replaces the engine's radars and keeps what it already said; a drive
+    /// that found no feed asks again now and then instead of staying mute to the end. Returns the `.passed` events of the
+    /// warned radars the new feed no longer has.
+    private func refreshEngineFeed(now: Date) -> [AlertEvent] {
+        guard let engine else {
+            if engineLoad == nil, now.timeIntervalSince(lastEngineLoadAt ?? .distantPast) >= Self.engineRetrySeconds {
+                loadEngine(resuming: resumedDrive)
+            }
+            return []
+        }
+        let feed = CurrentFeed.shared.current
+        guard feed.generation != engineFeed, let store = feed.store else { return [] }
+        engineFeed = feed.generation
+        let closed = engine.replace(store: store, roads: feed.roads)
+        logger.info("feed swapped mid-drive: \(store.count, privacy: .public) radars")
+        return closed
     }
 
     /// The one decoded feed of the process (`CurrentFeed`, loaded at launch step 4; the app lane copies the bundled
-    /// snapshot in on first launch) and the ledger from `AppPaths.passes`, pruned. Off the fix path. A feed swapped
-    /// mid-drive is used from the next drive. The stretch the ledger carries belongs to the drive that was killed
+    /// snapshot in on first launch) and the ledger from `AppPaths.passes`, pruned. Off the fix path. The stretch the ledger carries belongs to the drive that was killed
     /// inside it: a resumed drive restores it, a new drive never does.
-    private nonisolated static func buildEngine(resuming: Bool) async -> AlertEngine? {
+    private nonisolated static func buildEngine(resuming: Bool) async -> sending (engine: AlertEngine, feed: Int)? {
         let logger = Logger(subsystem: "io.github.geiserx.radares", category: "drive")
-        guard let store = await CurrentFeed.shared.loadIfNeeded() else {
+        await CurrentFeed.shared.loadIfNeeded()
+        let feed = CurrentFeed.shared.current
+        guard let store = feed.store else {
             logger.error("no feed loaded: no engine this drive")
             return nil
         }
@@ -344,7 +408,7 @@ public actor DriveSession {
             ledger = decoded
         }
         ledger.prune(now: Date())
-        return AlertEngine(store: store, roads: CurrentFeed.shared.roads, ledger: ledgerForEngine(ledger, resuming: resuming))
+        return (AlertEngine(store: store, roads: feed.roads, ledger: ledgerForEngine(ledger, resuming: resuming)), feed.generation)
     }
 
     /// The persisted ledger as the engine gets it: the passes always, the stretch only when the drive is the one
@@ -359,6 +423,11 @@ public actor DriveSession {
     /// writes this lane's rows (`passed`, `stretchEntered`, `stretchExited`; `driveEnded` is the coordinator's),
     /// persists the ledger on warn, pass, stretch entry and exit.
     private func dispatch(_ events: [AlertEvent], ledger: PassLedger, at fix: Fix?, force: Bool = false) async {
+        // Before anything suspends: the next drive may read the file at once.
+        if Self.persistsLedger(after: events.map(\.kind), force: force) {
+            Self.persist(ledger)
+        }
+        let deliver = deliver
         for event in events {
             switch event.kind {
             case .warn(let level):
@@ -377,10 +446,7 @@ public actor DriveSession {
             case .driveEnded:
                 break
             }
-            await surfaces.enqueue { await AlertDispatcher.shared.handle(event, at: fix) }
-        }
-        if Self.persistsLedger(after: events.map(\.kind), force: force) {
-            Self.persist(ledger)
+            await surfaces.enqueue { await deliver(event, fix) }
         }
     }
 

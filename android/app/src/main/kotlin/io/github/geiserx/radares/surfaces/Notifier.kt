@@ -6,10 +6,13 @@
 // connected the same call lands on the phone.
 //
 // Ids: tag `<radarId>#<passSeq>`, int id RADAR_ID. A later pass of the same radar is a new tag, so a new banner.
-// The previous radar's notification is removed when the next one posts, and a radar's own when it is passed.
+// The previous radar's notification is removed when the next sounded one posts, a radar's own when it is passed, and all
+// of them when the drive ends. A silent post (the opposite flow, a pacing gap) removes nothing: at twin cameras it would
+// replace the warning for the radar ahead.
 
 package io.github.geiserx.radares.surfaces
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -34,6 +37,9 @@ interface WarningPoster {
 
     /** Removes every notification of this radar (any pass). */
     fun removeRadar(radarId: String)
+
+    /** Removes every radar notification: the drive is over. */
+    fun removeAllRadars()
 }
 
 class Notifier(private val context: Context) : WarningPoster {
@@ -44,7 +50,7 @@ class Notifier(private val context: Context) : WarningPoster {
     override fun post(text: NotificationText, tag: String, silent: Boolean): String? {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return "notifications disabled"
         return try {
-            removeOtherRadars(keep = tag)
+            if (!silent) removeOtherRadars(keep = tag)
             cars.notify(tag, RADAR_ID, builder(text, silent))
             null
         } catch (e: SecurityException) {
@@ -57,6 +63,8 @@ class Notifier(private val context: Context) : WarningPoster {
     override fun removeRadar(radarId: String) {
         activeRadarTags().filter { it.substringBeforeLast('#') == radarId }.forEach { cars.cancel(it, RADAR_ID) }
     }
+
+    override fun removeAllRadars() = activeRadarTags().forEach { cars.cancel(it, RADAR_ID) }
 
     /** The builder, public for the test that checks the car extender and the channel. */
     fun builder(text: NotificationText, silent: Boolean): NotificationCompat.Builder {
@@ -76,7 +84,7 @@ class Notifier(private val context: Context) : WarningPoster {
             .setOnlyAlertOnce(true)
             .setSilent(silent)
             .setAutoCancel(true)
-            .setContentIntent(phoneIntent())
+            .setContentIntent(openAppIntent(context))
             .extend(car)
     }
 
@@ -86,12 +94,6 @@ class Notifier(private val context: Context) : WarningPoster {
 
     private fun activeRadarTags(): List<String> =
         system.activeNotifications.filter { it.id == RADAR_ID && it.tag != null }.map { it.tag }
-
-    private fun phoneIntent(): PendingIntent = PendingIntent.getActivity(
-        context, 0,
-        Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-    )
 
     /**
      * Opens the car screen when the banner is tapped on Android Auto. CarPendingIntent accepts only a CarAppService
@@ -112,13 +114,31 @@ class Notifier(private val context: Context) : WarningPoster {
         const val HEALTH_ID = 3
         const val CAR_APP_SERVICE = "io.github.geiserx.radares.car.RadaresCarAppService"
 
+        private fun openAppIntent(context: Context): PendingIntent = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        /** The silent notice Android requires while the drive service runs: no actions; a tap shows the map. */
+        fun driveNotification(context: Context): Notification =
+            NotificationCompat.Builder(context, CHANNEL_CONDUCCION)
+                .setSmallIcon(R.drawable.ic_stat_radar)
+                .setContentTitle(context.getString(R.string.drive_notification))
+                .setContentIntent(openAppIntent(context))
+                .setSilent(true)
+                .setOngoing(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .build()
+
         /** The three channels, created at every launch (creating an existing channel changes nothing). */
         fun createChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_RADARES, context.getString(R.string.channel_radares), NotificationManager.IMPORTANCE_HIGH).apply {
                     description = context.getString(R.string.channel_radares_desc)
-                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 },
             )
             nm.createNotificationChannel(

@@ -20,19 +20,20 @@ final class WakeUpsTests: XCTestCase {
     }
 
     @MainActor
-    private func wakeUps(_ seen: Seen) -> WakeUps {
+    private func wakeUps(_ seen: Seen, foreground: Bool = false) -> WakeUps {
         WakeUps(
             onMonitorEvent: { _ in },
             onSignificantChange: { seen.wakes.append($0) },
             onInitialFix: { seen.initial.append($0) },
-            onAuthorizationChange: { _ in }
+            onAuthorizationChange: { _ in },
+            isForeground: { foreground }
         )
     }
 
     @MainActor
     func testTheCachedDeliveryOfAUserLaunchIsTheInitialFixNotAWake() async {
         let seen = Seen()
-        let w = wakeUps(seen)
+        let w = wakeUps(seen, foreground: true)
         w.expectInitialDelivery()
         await w.significantChange(fix(10))
         XCTAssertEqual(seen.initial.map(\.timestamp), [Date(timeIntervalSince1970: 10)])
@@ -45,24 +46,32 @@ final class WakeUpsTests: XCTestCase {
         XCTAssertEqual(seen.initial.count, 1)
     }
 
-    /// A fresh device has nothing cached: its first delivery comes with the first movement, later than the window
-    /// and with a fresh timestamp, and must wake. An old timestamp is cached whenever it arrives.
+    /// iOS does not mark every launch it makes for a location event: without a scene, a recent first delivery is the
+    /// event. Only an old position, whenever it lands, is the cached one.
     @MainActor
-    func testALateFreshFirstDeliveryIsAWake() async {
+    func testWithoutASceneARecentFirstDeliveryIsAWakeAndAnOldOneIsNot() async {
+        let start = Date(timeIntervalSince1970: 1000)
         let seen = Seen()
         let w = wakeUps(seen)
-        let start = Date(timeIntervalSince1970: 100)
         w.expectInitialDelivery(at: start)
-        await w.significantChange(fix(160), receivedAt: start.addingTimeInterval(60))
-        XCTAssertEqual(seen.wakes.count, 1, "60 s after the start with a fresh timestamp: movement")
+        await w.significantChange(fix(1000 - Thresholds.slcStaleSeconds + 10))
+        XCTAssertEqual(seen.wakes.count, 1, "taken just before the launch it caused")
         XCTAssertTrue(seen.initial.isEmpty)
 
         let cached = Seen()
         let c = wakeUps(cached)
         c.expectInitialDelivery(at: start)
-        await c.significantChange(fix(50), receivedAt: start.addingTimeInterval(60))
-        XCTAssertEqual(cached.initial.count, 1, "a timestamp older than the start is the cached position whenever it lands")
+        await c.significantChange(fix(1000 - Thresholds.slcStaleSeconds - 10))
+        XCTAssertEqual(cached.initial.count, 1)
         XCTAssertTrue(cached.wakes.isEmpty)
+    }
+
+    func testARecentDeliveryWhereTheCarWasParkedIsNotMovement() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let here = fix(990)
+        XCTAssertTrue(LocationRules.isCachedDelivery(here, startedAt: start, foreground: false, fenceCenter: here.coordinate))
+        let far = Geo.destination(from: here.coordinate, bearingDegrees: 90, metres: 600)
+        XCTAssertFalse(LocationRules.isCachedDelivery(here, startedAt: start, foreground: false, fenceCenter: far))
     }
 
     @MainActor

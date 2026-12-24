@@ -141,7 +141,7 @@ private fun HealthRowView(row: HealthRow, onAction: () -> Unit) {
     }
 }
 
-private fun openAppSettings(context: Context) = context.startActivity(
+internal fun openAppSettings(context: Context) = context.startActivity(
     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
 )
 

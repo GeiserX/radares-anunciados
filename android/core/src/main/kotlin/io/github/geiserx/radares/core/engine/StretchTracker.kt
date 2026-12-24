@@ -57,6 +57,7 @@ class StretchTracker() {
     }
 
     /// One fix. `candidates` are the lines the engine allows to enter (alertable, not fired or cooling down).
+    /// `fullOnly` names the candidates already shown for the opposite flow: they may only be entered, not shown again.
     fun ingest(
         fix: Fix,
         courseDegrees: Double?,
@@ -64,6 +65,7 @@ class StretchTracker() {
         speedMps: Double?,
         candidates: List<Radar>,
         now: Instant,
+        fullOnly: Set<String> = emptySet(),
     ): Change? {
         // Keep the gate distances for every candidate line, inside or not.
         val seen = mutableSetOf<String>()
@@ -142,6 +144,7 @@ class StretchTracker() {
                 warnDistance = warnDistance,
             )
             val level = approach.level ?: continue
+            if (level != Level.FULL && radar.id in fullOnly) continue
             if (!(Geo.angleDiff(course, Geo.bearing(near, far)) <= Thresholds.stretchEntryDeg)) continue
             if (level == Level.FULL) {
                 enter(radar, near, far, speedMps, fix.coordinate, now)

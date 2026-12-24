@@ -87,6 +87,8 @@ public final class FeedRefresher {
     private func postHealthNoticeIfRed() async {
         guard UIApplication.shared.applicationState != .active else { return }
         let inputs = await HealthMonitor().collect()
+        // Switched off or paused on purpose: that is not a fault to report every day.
+        guard inputs.warningsEnabled, !inputs.warningsPausedToday else { return }
         let locale = Locale.autoupdatingCurrent
         guard let red = healthReport(inputs, locale: locale).first(where: { $0.status == .fail }) else { return }
         let open = Phrasing.isEnglish(locale) ? "Open the app." : "Abre la app."
@@ -134,7 +136,7 @@ public final class FeedRefresher {
             switch try await FeedClient().fetch(ifNoneMatch: etag) {
             case .notModified:
                 feedAnswered = true
-                meta.checkedAt = now
+                meta.confirm(at: now)
                 meta.lastError = nil
                 meta.consecutiveFailures = 0
                 files.writeMeta(meta)
@@ -149,10 +151,10 @@ public final class FeedRefresher {
                         etag: newEtag,
                         lastModified: lastModified,
                         fetchedAt: now,
-                        checkedAt: now,
                         featureCount: feed.radars.count,
                         countsByKind: feed.countsByKind
                     )
+                    fresh.confirm(at: now)
                     // The sidecar's own ETag and dates are not the feed's: a new feed keeps them.
                     fresh.roadsEtag = meta.roadsEtag
                     fresh.roadsFetchedAt = meta.roadsFetchedAt
@@ -164,11 +166,11 @@ public final class FeedRefresher {
                     AppLog.shared.post(.feedChecked(etag: newEtag, notModified: false))
                     AppLog.shared.post(.feedUpdated(count: feed.radars.count, etag: newEtag))
                 case let .failure(error):
-                    fail(&meta, "\(error)", at: now)
+                    fail(&meta, "\(error)")
                 }
             }
         } catch {
-            fail(&meta, error.localizedDescription, at: now)
+            fail(&meta, error.localizedDescription)
         }
         // The sidecar after the feed answered (200 or 304), with its own ETag; its failure never touches the feed's
         // health, and it keeps the previous file.
@@ -218,8 +220,8 @@ public final class FeedRefresher {
         Logger(subsystem: "io.github.geiserx.radares", category: "feed").error("roads refresh failed: \(message, privacy: .public)")
     }
 
-    nonisolated private static func fail(_ meta: inout FeedMeta, _ message: String, at now: Date) {
-        meta.checkedAt = now
+    /// `checkedAt` stays: a failed attempt confirms nothing about the stored feed.
+    nonisolated private static func fail(_ meta: inout FeedMeta, _ message: String) {
         meta.lastError = message
         meta.consecutiveFailures += 1
         FileStore.shared.writeMeta(meta)

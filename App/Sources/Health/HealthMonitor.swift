@@ -29,6 +29,8 @@ public final class HealthMonitor {
         // coordinator. The session diagnostics arrive on a stream, so until the first one lands the status-derived
         // flags stand in; a flag set on either side is red.
         let location = await LocationCoordinator.shared.healthSnapshot()
+        inputs.warningsEnabled = location.warningsEnabled
+        inputs.warningsPausedToday = location.warningsPausedToday
         inputs.locationAuthorization = location.authorization
         inputs.preciseLocation = location.preciseLocation
         inputs.sessionDiagnostics = Self.merge(
@@ -94,6 +96,7 @@ public final class HealthMonitor {
         // Datos.
         let meta = FileStore.shared.readMeta()
         inputs.feedFetchedAt = meta.fetchedAt
+        inputs.feedCheckedAt = meta.currentAsOf
         inputs.feedFeatureCount = meta.featureCount
         inputs.feedConsecutiveFailures = meta.consecutiveFailures
 

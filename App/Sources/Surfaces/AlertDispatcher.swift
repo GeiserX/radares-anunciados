@@ -3,7 +3,8 @@
 //
 // Every AlertEvent goes through here to speech and the notification (design 4). Nothing has to be started or
 // left on screen: the app wakes itself, warns by voice and posts a Time Sensitive notification, like a
-// notification app. A missing surface changes nothing upstream; the sink outcomes go to the log on every alert.
+// notification app. The two never wait for each other: `handle` posts the notification and returns, the voice runs in
+// a queue of its own with a deadline on every step, and a sentence that was not heard sounds the notification again. A missing surface changes nothing upstream; the sink outcomes go to the log on every alert.
 //
 // What each event does:
 //   .warn(.full), .stretchEntered   speech + the Time Sensitive notification; one `alert` log row with the sink outcomes
@@ -21,6 +22,24 @@ import RadaresCore
 import UserNotifications
 import os
 
+/// The voice as the dispatcher uses it (`SpeechAnnouncer`; a test stands in for one that hangs or fails).
+@MainActor
+protocol WarningVoice: AnyObject, Sendable {
+    func speak(_ phrase: Phrase, as kind: SpeechAnnouncer.Utterance, onLateFailure: @escaping @MainActor () -> Void) async -> SpeechOutcome
+    func beginDrive() async
+    func endDrive() async
+}
+
+/// The notifications as the dispatcher uses them (`Notifier`).
+@MainActor
+protocol WarningNotifications: AnyObject, Sendable {
+    func post(_ phrase: Phrase, id: String, silent: Bool, voiceEnabled: Bool, voiceFailed: Bool) async -> (any Error)?
+    func removeRadarNotifications(except keep: String?, radarID: String?) async
+}
+
+extension SpeechAnnouncer: WarningVoice {}
+extension Notifier: WarningNotifications {}
+
 @MainActor
 public final class AlertDispatcher {
     public static let shared = AlertDispatcher()
@@ -34,14 +53,30 @@ public final class AlertDispatcher {
         set { UserDefaults.standard.set(newValue, forKey: Self.voiceKey) }
     }
 
-    private let speech = SpeechAnnouncer.shared
-    private let notifier = Notifier.shared
+    private let speech: any WarningVoice
+    private let notifier: any WarningNotifications
+    /// Every use of the voice, in order, off the notification's path.
+    private let voice = SerialTaskQueue()
+    /// Longer than the announcer's own deadlines together: this one only guards the queue.
+    private let voiceDeadline: Duration
+    /// The notification on screen per radar id, so a late voice failure never brings back a warning already passed.
+    private var onScreen: [String: String] = [:]
+    /// The last use of the notifications: posts and removals run one at a time, in the order they were asked for.
+    private var lastNotificationUse: Task<Void, Never>?
     private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "dispatch")
 
-    private init() {}
+    init(
+        speech: any WarningVoice = SpeechAnnouncer.shared, notifier: any WarningNotifications = Notifier.shared,
+        voiceDeadline: Duration = .seconds(10)
+    ) {
+        self.speech = speech
+        self.notifier = notifier
+        self.voiceDeadline = voiceDeadline
+    }
 
-    /// `fix` is the fix the event was decided on: its position and speed go into the `alert` row. Without it the
-    /// row carries the radar's gate and the content's speed.
+    /// Returns once the notification is posted; the voice follows on its own. `fix` is the fix the event was decided
+    /// on: its position and speed go into the `alert` row. Without it the row carries the radar's gate and the
+    /// content's speed.
     public func handle(_ event: AlertEvent, at fix: Fix? = nil) async {
         switch event.kind {
         case .warn(let level):
@@ -51,20 +86,40 @@ public final class AlertDispatcher {
             await alert(event, level: event.phrase == nil ? .visual : .full, fix: fix)
         case .passed:
             if let id = event.radar?.id {
-                await notifier.removeRadarNotifications(radarID: id)
+                onScreen[id] = nil
+                await useNotifications { await $0.removeRadarNotifications(except: nil, radarID: id) }
             }
         case .stretchExited:
             if voiceEnabled, let phrase = event.phrase {
-                _ = await speech.speak(phrase, as: .exit)
+                await useVoice { _ = await $0.speak(phrase, as: .exit, onLateFailure: {}) }
             }
         case .driveEnded:
-            await speech.endDrive()
+            await useVoice { await $0.endDrive() }
         }
+    }
+
+    /// Runs `use` after every earlier post and removal has finished, and returns its result. A post suspends between its
+    /// checks and the moment iOS has it; a removal in that gap would find nothing and the post would land after it.
+    private func useNotifications<T: Sendable>(_ use: @escaping @MainActor (any WarningNotifications) async -> T) async -> T {
+        let (previous, notifier) = (lastNotificationUse, notifier)
+        let task = Task { @MainActor in
+            await previous?.value
+            return await use(notifier)
+        }
+        lastNotificationUse = Task { _ = await task.value }
+        return await task.value
+    }
+
+    /// Queues a use of the voice and returns; one that does not finish in time stops holding the queue.
+    private func useVoice(_ use: @escaping @MainActor @Sendable (any WarningVoice) async -> Void) async {
+        let speech = speech
+        let deadline = voiceDeadline
+        await voice.enqueue { _ = await withDeadline(deadline) { await use(speech) } }
     }
 
     /// Called by the location lane at the first fix of a drive: the once-per-drive audio fallback takes its session here.
     public func driveDidStart() async {
-        await speech.beginDrive()
+        await useVoice { await $0.beginDrive() }
     }
 
     private func alert(_ event: AlertEvent, level: Level, fix: Fix?) async {
@@ -77,11 +132,43 @@ public final class AlertDispatcher {
         }
         let phrase = level == .full ? event.phrase : nil
         let text = Self.notificationPhrase(for: event, level: level, locale: .autoupdatingCurrent)
-        // The two sinks run side by side: a slow audio session never holds back the banner.
-        async let spoken = speakIfWanted(phrase)
-        async let posted = post(text, for: event, level: level)
-        let sinks = [await spoken, await posted].compactMap { $0 }
+        let id = notificationID(for: event)
+        let silent = Self.isSilent(level: level)
+        if let radarID = event.radar?.id, text != nil {
+            // A sounded post clears the other radars' rows (`Notifier.removedBeforePosting`).
+            if !silent { onScreen = [:] }
+            onScreen[radarID] = id
+        }
+        let posted = await post(text, id: id, silent: silent)
+        guard let phrase, voiceEnabled else {
+            log(event, level: level, fix: fix, sinks: [posted].compactMap { $0 }, phrase: phrase)
+            return
+        }
+        let speech = speech
+        let deadline = voiceDeadline
+        await voice.enqueue { [weak self] in
+            let outcome = await withDeadline(deadline) {
+                await speech.speak(phrase, as: .warning, onLateFailure: {
+                    Task { await self?.soundInstead(text, id: id, for: event) }
+                })
+            } ?? .failed(setActiveError: "timeout")
+            if outcome.isSilent { await self?.soundInstead(text, id: id, for: event) }
+            await self?.log(event, level: level, fix: fix, sinks: [outcome.sink, posted].compactMap { $0 }, phrase: phrase)
+        }
+    }
 
+    /// The voice did not come: the same notification again, with the default sound, while its radar is still ahead.
+    private func soundInstead(_ phrase: Phrase?, id: String, for event: AlertEvent) async {
+        guard let phrase, let radarID = event.radar?.id else { return }
+        await useNotifications { [weak self] notifier in
+            // Asked when its turn comes: the radar may have been passed while an earlier post was on its way.
+            guard let self, onScreen[radarID] == id else { return }
+            logger.warning("no voice for \(radarID, privacy: .public): sounding the notification")
+            _ = await notifier.post(phrase, id: id, silent: false, voiceEnabled: true, voiceFailed: true)
+        }
+    }
+
+    private func log(_ event: AlertEvent, level: Level, fix: Fix?, sinks: [SinkOutcome], phrase: Phrase?) {
         let radar = event.radar
         let speed = fix?.speed ?? event.content.speedKmh.map { Double($0) / 3.6 }
         AppLog.shared.post(.alert(
@@ -101,15 +188,13 @@ public final class AlertDispatcher {
         logger.notice("alert \(radar?.id ?? "-", privacy: .public) \(level.rawValue, privacy: .public) \(summary, privacy: .public)")
     }
 
-    private func speakIfWanted(_ phrase: Phrase?) async -> SinkOutcome? {
-        guard let phrase, voiceEnabled else { return nil }
-        return await speech.speak(phrase).sink
-    }
-
     /// The Time Sensitive notification, unconditional: every warning posts one; every `.visual` one silently.
-    private func post(_ phrase: Phrase?, for event: AlertEvent, level: Level) async -> SinkOutcome? {
+    private func post(_ phrase: Phrase?, id: String, silent: Bool) async -> SinkOutcome? {
         guard let phrase else { return nil }
-        let error = await notifier.post(phrase, id: notificationID(for: event), silent: Self.isSilent(level: level))
+        let voiceEnabled = voiceEnabled
+        let error = await useNotifications {
+            await $0.post(phrase, id: id, silent: silent, voiceEnabled: voiceEnabled, voiceFailed: false)
+        }
         return SinkOutcome(sink: .notification, ok: error == nil, detail: error.map { String(describing: $0) })
     }
 

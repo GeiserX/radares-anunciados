@@ -87,4 +87,71 @@ final class MapRulesTests: XCTestCase {
         )
         XCTAssertNil(pointItem.line, "a point never gets a line, even when a road is supplied")
     }
+
+    func testTheRegionOnScreenDecidesTheRadiusWithinItsLimits() {
+        XCTAssertEqual(MapRules.Query(centre: leon, latitudeSpan: 0.001, longitudeSpan: 0.001).radius, Thresholds.mapRadiusM)
+        XCTAssertEqual(MapRules.Query(centre: leon, latitudeSpan: 0.2, longitudeSpan: 0.1).radius, 11_132, accuracy: 10)
+        XCTAssertEqual(MapRules.Query(centre: leon, latitudeSpan: 8, longitudeSpan: 8).radius, MapRules.Query.maxRadius)
+    }
+
+    /// The scan runs again when the screen leaves what was drawn, not on every tick.
+    func testWhatWasDrawnCoversASmallMoveAndNotALargeOne() {
+        let drawn = MapRules.Query(centre: leon, radius: 10_000)
+        func moved(_ metres: Double, radius: Double = 10_000) -> MapRules.Query {
+            MapRules.Query(centre: Geo.destination(from: leon, bearingDegrees: 0, metres: metres), radius: radius)
+        }
+        XCTAssertTrue(drawn.covers(moved(0)))
+        XCTAssertTrue(drawn.covers(moved(4_000)))
+        XCTAssertFalse(drawn.covers(moved(6_000)))
+        XCTAssertFalse(drawn.covers(moved(0, radius: 20_000)), "zoomed out")
+        XCTAssertFalse(MapRules.Query(centre: leon, radius: 30_000).covers(moved(0, radius: 6_000)), "zoomed far in")
+    }
+
+    /// What makes a parked map ask again: another feed, another sidecar (a new generation, the same store), another day.
+    func testTheListsAreAskedForAgainWhenTheFeedOrTheMadridDayChanges() {
+        let store = RadarStore(radars: [])
+        // 23:30 in Madrid on 23 October: an hour later it is another day there, and still the 23rd in UTC.
+        let evening = day(0).addingTimeInterval(23.5 * 3600)
+        let inputs = MapRules.Inputs(store: store, generation: 1, now: evening)
+        XCTAssertEqual(inputs, MapRules.Inputs(store: store, generation: 1, now: evening.addingTimeInterval(60)))
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: store, generation: 2, now: evening), "a new road sidecar")
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: RadarStore(radars: []), generation: 1, now: evening), "a new feed")
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: store, generation: 1, now: evening.addingTimeInterval(3600)), "past midnight in Madrid")
+    }
+
+    func testTheCardFallsBackToTheNearestRadarDuringADrive() {
+        let near = Radar(id: "near", kind: .fixed, role: .point, start: leon, name: "near", source: "dgt", attribution: "")
+        let next = Radar(id: "next", kind: .fixed, role: .point, start: leon, name: "next", source: "dgt", attribution: "")
+        let idle = MapRules.Nearest(radar: near, metres: 3000)
+        var snapshot = DriveSnapshot.empty(at: today)
+        XCTAssertEqual(MapRules.nearest(snapshot: nil, idle: idle), idle)
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), idle, "nothing within the engine's reach")
+        snapshot.next = next
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), idle, "no distance to show")
+        snapshot.distanceMetres = 800
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), MapRules.Nearest(radar: next, metres: 800))
+        XCTAssertNil(MapRules.nearest(snapshot: .empty(at: today), idle: nil))
+    }
+
+    func testTheScreenStaysOnDuringADriveAndAShortStop() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        XCTAssertTrue(MapRules.keepsScreenAwake(.driving, now: now))
+        XCTAssertTrue(MapRules.keepsScreenAwake(.paused(since: now.addingTimeInterval(-60)), now: now))
+        XCTAssertFalse(MapRules.keepsScreenAwake(.paused(since: now.addingTimeInterval(-600)), now: now), "parked")
+        XCTAssertFalse(MapRules.keepsScreenAwake(.idle, now: now))
+        XCTAssertFalse(MapRules.keepsScreenAwake(.probing, now: now))
+    }
+
+    func testTheCardTellsADriveFromAPreview() {
+        XCTAssertEqual(MapRules.status(state: .idle, warningsOff: false), .idle)
+        XCTAssertEqual(MapRules.status(state: .idle, warningsOff: true), .off)
+        XCTAssertEqual(MapRules.status(state: .driving, warningsOff: true), .driving, "a test drive warns with the switch off")
+        XCTAssertEqual(MapRules.status(state: .paused(since: today), warningsOff: false), .paused)
+    }
+
+    func testTheMapMovesOnlyWhenThePositionDid() {
+        XCTAssertTrue(MapRules.hasMoved(from: nil, to: leon))
+        XCTAssertFalse(MapRules.hasMoved(from: leon, to: Geo.destination(from: leon, bearingDegrees: 0, metres: 3)))
+        XCTAssertTrue(MapRules.hasMoved(from: leon, to: Geo.destination(from: leon, bearingDegrees: 0, metres: 30)))
+    }
 }

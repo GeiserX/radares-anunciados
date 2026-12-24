@@ -232,7 +232,7 @@ final class AlertEngineVectorTests: XCTestCase {
     func testFirstSeenAt40mIsCardOnly() throws { try check("a2-first-seen-40m") }
     func testUTurnInsideFiveMinutesIsOnePass() throws { try check("a2-uturn-5min") }
     func testReapproachAfterElevenMinutesAndThreeKmFiresAgain() throws { try check("a2-uturn-11min-3km") }
-    func testPairPacingOneSpokenOneVisual() throws { try check("pair-123m-pacing") }
+    func testPairPacingTheSecondIsVisualThenSpokenAfterTheGap() throws { try check("pair-123m-pacing") }
     func testPairOnOneFixIsOneSentence() throws { try check("pair-123m-same-fix") }
     func testCorridorFromTheWest() throws { try check("corridor-n232-from-west") }
     func testCorridorFromTheEast() throws { try check("corridor-n232-from-east") }

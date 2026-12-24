@@ -32,6 +32,9 @@ enum class Wake(val wire: String) {
     OnFoot("on_foot"),
     Still("still"),
     Fence("fence"),
+
+    /** The app is open and its own fixes show a moving car. */
+    Foreground("foreground"),
     SelfTest("self_test");
 
     companion object {
@@ -51,6 +54,8 @@ object WakeUps {
     /** Newest transition seen: "IN_VEHICLE:0", "STILL:0", "ON_FOOT:0" and its time. */
     const val KEY_LAST_TRANSITION = "transition.last"
     const val KEY_LAST_TRANSITION_AT = "transition.at"
+    /** When the phone got into the vehicle it is in; absent once it left it or walked. */
+    const val KEY_IN_VEHICLE_AT = "transition.inVehicleAt"
     const val OK = "ok"
 
     fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -89,6 +94,8 @@ object WakeUps {
         prefs(context).edit {
             putLong(KEY_FENCE_LAT, java.lang.Double.doubleToRawLongBits(at.latitude))
             putLong(KEY_FENCE_LON, java.lang.Double.doubleToRawLongBits(at.longitude))
+            // The earlier fence is replaced: nothing is registered until Play Services answers.
+            remove(KEY_FENCE_RESULT)
         }
         if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION) || !granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
             record(context, KEY_FENCE_RESULT, KEY_FENCE_AT, "permission denied")
@@ -116,6 +123,11 @@ object WakeUps {
         }
     }
 
+    /** Where a fence is registered now; null when the last registration failed or has no answer yet. */
+    fun armedFence(context: Context): Coordinate? =
+        if (prefs(context).getString(KEY_FENCE_RESULT, null) == OK) parkedPosition(context) else null
+
+    /** Where the phone last parked, whether or not its fence could be registered. */
     fun parkedPosition(context: Context): Coordinate? {
         val p = prefs(context)
         if (!p.contains(KEY_FENCE_LAT)) return null
@@ -130,6 +142,11 @@ object WakeUps {
         prefs(context).edit {
             putString(KEY_LAST_TRANSITION, "$activity:$transition")
             putLong(KEY_LAST_TRANSITION_AT, atMillis)
+            val entered = transition == ActivityTransition.ACTIVITY_TRANSITION_ENTER
+            when (activity) {
+                DetectedActivity.IN_VEHICLE -> if (entered) putLong(KEY_IN_VEHICLE_AT, atMillis) else remove(KEY_IN_VEHICLE_AT)
+                DetectedActivity.ON_FOOT -> if (entered) remove(KEY_IN_VEHICLE_AT)
+            }
         }
     }
 

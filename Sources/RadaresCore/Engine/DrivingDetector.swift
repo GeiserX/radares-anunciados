@@ -1,7 +1,7 @@
 // Lane: core
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Pure driving-state rules (design 3.1): driveFixes at driveSpeedMps start, stationary or pauseSlowSeconds pause,
+// Pure driving-state rules (design 3.1): driveFixes in a row at driveSpeedMps start, stationary or pauseSlowSeconds pause,
 // a resume within pauseEndMinutes continues, later ends. Time comes from the fixes, never from a clock.
 
 import Foundation
@@ -24,18 +24,24 @@ public struct DrivingDetector: Sendable {
     public private(set) var phase: Phase = .idle
     private var fastFixes = 0
     private var slowSince: Date?
+    private var speeds = SpeedEstimator()
 
     public init() {}
 
     public mutating func ingest(_ fix: Fix) -> DriveSignal {
-        let speed = fix.speed ?? 0
+        let known = speeds.speed(for: fix)
+        let speed = known ?? 0
         switch phase {
         case .idle:
             if fix.isStationary {
                 fastFixes = 0
                 return .none
             }
-            guard speed >= Thresholds.driveSpeedMps else { return .none }
+            guard speed >= Thresholds.driveSpeedMps else {
+                // In a row: a slow fix starts the count again. One with no speed at all says nothing either way.
+                if known != nil { fastFixes = 0 }
+                return .none
+            }
             fastFixes += 1
             guard fastFixes >= Thresholds.driveFixes else { return .none }
             phase = .driving

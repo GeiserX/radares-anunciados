@@ -94,6 +94,9 @@ object FeedDecoder {
         }
 
         val direction = parseDirection(props.direction)
+        // The feed's travel bearing replaces the OSM `direction` number when present, and the radar is then not
+        // bidirectional; the place-name text is still spoken (SPEC 2).
+        val travelBearing = if (props.directionSemantics == "travel") props.bearing?.takeIf { it.isFinite() }?.let { Geo.normalize(it) } else null
         val from = props.kmFrom
         val to = props.kmTo
         val roadMetres = if (from != null && to != null) abs(to - from) * 1000 else null
@@ -111,8 +114,8 @@ object FeedDecoder {
             kmFrom = props.kmFrom,
             kmTo = props.kmTo,
             maxspeed = props.maxspeed,
-            bearing = direction.bearing,
-            bidirectional = direction.bidirectional,
+            bearing = travelBearing ?: direction.bearing,
+            bidirectional = travelBearing == null && direction.bidirectional,
             directionText = direction.text,
             validFrom = day(props.validFrom),
             validTo = day(props.validTo),
@@ -121,7 +124,7 @@ object FeedDecoder {
             attribution = props.attribution ?: "",
             url = props.url?.takeIf { isUrl(it) },
             province = props.province,
-            travelBearing = if (props.directionSemantics == "travel") props.bearing?.takeIf { it.isFinite() }?.let { Geo.normalize(it) } else null,
+            travelBearing = travelBearing,
             geometryIsChord = props.geometryIsChord,
             sectionOf = props.sectionOf,
         )

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The foreground service of type location that runs while the phone may be in a car (SPEC 8). Started only by
-// the wake-ups (transition, fence, boot never starts it), never by a button. Its notification is the minimal
+// the wake-ups (transition, fence, boot never starts it) or by the map when it sees the car already moving, never by a
+// button. Its notification is the minimal
 // silent one Android requires for a foreground service, on the "conduccion" channel: no actions, no stop button,
 // nothing the driver has to look at. The warnings themselves are separate notifications on "radares".
 //
@@ -10,23 +11,22 @@
 
 package io.github.geiserx.radares.drive
 
-import android.app.Notification
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Handler
 import android.os.Looper
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.location.ActivityTransition
 import com.google.android.gms.location.DetectedActivity
-import io.github.geiserx.radares.R
 import io.github.geiserx.radares.RadaresApp
 import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.feed.FeedRefreshPolicy
 import io.github.geiserx.radares.surfaces.Notifier
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.util.concurrent.Executors
 
@@ -48,7 +48,9 @@ class DriveService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         val graph = RadaresApp.graph(this)
-        location = FusedLocationSource(this) { isStationary(this) }
+        location = FusedLocationSource(this, onFailure = { graph.log.note("location updates failed: $it") }) {
+            isStationary(this, controller.since?.toEpochMilli() ?: 0)
+        }
         controller = DriveController(
             clock = Instant::now,
             engineFactory = { resuming ->
@@ -62,7 +64,10 @@ class DriveService : LifecycleService() {
             sink = graph.dispatcher,
             events = graph.log,
             ledgerSaver = { ledger -> io.execute { graph.ledger.save(ledger) } },
-            armFence = { WakeUps.armFence(this, it) },
+            armFence = {
+                WakeUps.armFence(this, it)
+                graph.location.remember(it)
+            },
             stopService = { main.post { stopSelf() } },
             recentInVehicle = { recentInVehicle(this) },
             onDriveStart = {
@@ -75,6 +80,8 @@ class DriveService : LifecycleService() {
             graph.snapshot.value = if (on) snapshot else null
             graph.driveOn.value = on
         }
+        // A feed downloaded mid-drive warns at once, not on the next drive.
+        lifecycleScope.launch { graph.feed.store.collect { store -> store?.let(controller::replaceStore) } }
         running = this
         main.postDelayed(tick, 1000)
     }
@@ -83,7 +90,7 @@ class DriveService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         // Within 5 s of startForegroundService, before anything else can fail.
         try {
-            startForeground(Notifier.DRIVE_ID, foregroundNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            startForeground(Notifier.DRIVE_ID, Notifier.driveNotification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
         } catch (e: Exception) {
             // Background location revoked (Android 14 refuses the type) or a background-start restriction.
             RadaresApp.graph(this).log.note("foreground start refused: ${e.javaClass.simpleName}: ${e.message}")
@@ -116,21 +123,13 @@ class DriveService : LifecycleService() {
         location.stop()
         RadaresApp.graph(this).driveOn.value = false
         RadaresApp.graph(this).snapshot.value = null
+        // Whatever ended the service, no warning outlives its drive.
+        RadaresApp.graph(this).notifier.removeAllRadars()
         io.shutdown()
         super.onDestroy()
     }
 
     private fun graph() = RadaresApp.graph(this)
-
-    private fun foregroundNotification(): Notification =
-        NotificationCompat.Builder(this, Notifier.CHANNEL_CONDUCCION)
-            .setSmallIcon(R.drawable.ic_stat_radar)
-            .setContentTitle(getString(R.string.drive_notification))
-            .setSilent(true)
-            .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
 
     companion object {
         const val EXTRA_WAKE = "wake"
@@ -154,19 +153,23 @@ class DriveService : LifecycleService() {
             service.main.post { if (running == service) service.controller.onWake(wake) }
         }
 
-        /** The newest transition is STILL enter with no IN_VEHICLE since: the fixes are stationary. */
-        fun isStationary(context: Context): Boolean {
-            val last = WakeUps.prefs(context).getString(WakeUps.KEY_LAST_TRANSITION, null) ?: return false
-            return last == "${DetectedActivity.STILL}:${ActivityTransition.ACTIVITY_TRANSITION_ENTER}"
-        }
-
-        /** An IN_VEHICLE enter in the last Thresholds.motionWindowSeconds starts the drive at once. */
-        fun recentInVehicle(context: Context, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        /**
+         * The newest transition is STILL enter, and it came after the probe or drive began (`sinceMillis`): an older one
+         * is the parked car before it left.
+         */
+        fun isStationary(context: Context, sinceMillis: Long): Boolean {
             val p = WakeUps.prefs(context)
             val last = p.getString(WakeUps.KEY_LAST_TRANSITION, null) ?: return false
-            val at = p.getLong(WakeUps.KEY_LAST_TRANSITION_AT, 0)
-            return last == "${DetectedActivity.IN_VEHICLE}:${ActivityTransition.ACTIVITY_TRANSITION_ENTER}" &&
-                nowMillis - at <= (Thresholds.motionWindowSeconds * 1000).toLong()
+            return p.getLong(WakeUps.KEY_LAST_TRANSITION_AT, 0) > sinceMillis && last == "${DetectedActivity.STILL}:${ActivityTransition.ACTIVITY_TRANSITION_ENTER}"
+        }
+
+        /**
+         * An IN_VEHICLE enter in the last Thresholds.motionWindowSeconds, not left or walked away from since, starts the
+         * drive at once. A STILL after it is a red light.
+         */
+        fun recentInVehicle(context: Context, nowMillis: Long = System.currentTimeMillis()): Boolean {
+            val at = WakeUps.prefs(context).getLong(WakeUps.KEY_IN_VEHICLE_AT, 0)
+            return at > 0 && nowMillis - at <= (Thresholds.motionWindowSeconds * 1000).toLong()
         }
     }
 }

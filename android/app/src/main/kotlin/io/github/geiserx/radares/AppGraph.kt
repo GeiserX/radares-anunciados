@@ -11,6 +11,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import io.github.geiserx.radares.core.engine.DriveSnapshot
 import io.github.geiserx.radares.core.engine.PassLedgerFile
+import io.github.geiserx.radares.drive.DriveService
+import io.github.geiserx.radares.drive.ForegroundLocation
+import io.github.geiserx.radares.drive.FusedPositionSource
+import io.github.geiserx.radares.drive.LocationAccess
+import io.github.geiserx.radares.drive.Wake
+import io.github.geiserx.radares.drive.WakeUps
 import io.github.geiserx.radares.feed.FeedClient
 import io.github.geiserx.radares.feed.FeedRepository
 import io.github.geiserx.radares.feed.FeedStore
@@ -32,6 +38,19 @@ class AppGraph(val context: Context) {
     val notifier = Notifier(context)
     val speaker: Speaker by lazy { Speaker(context) }
     val dispatcher: AlertDispatcher by lazy { AlertDispatcher(speaker, notifier, log, ::nextPassSeq) }
+
+    /** The position while the app is open: the map, the first parked fence, a drive already under way. */
+    val location: ForegroundLocation by lazy {
+        ForegroundLocation(
+            source = FusedPositionSource(context) { log.note("location: $it") },
+            prefs = prefs,
+            permitted = { LocationAccess.of(context) == LocationAccess.READY },
+            driveOn = { driveOn.value },
+            fenceAt = { WakeUps.armedFence(context) },
+            armFence = { WakeUps.armFence(context, it) },
+            startDrive = { DriveService.start(context, Wake.Foreground) },
+        )
+    }
 
     /** The card the map and the car screen show; null outside a drive. */
     val snapshot = MutableStateFlow<DriveSnapshot?>(null)

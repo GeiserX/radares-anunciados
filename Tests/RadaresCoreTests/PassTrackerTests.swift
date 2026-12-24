@@ -48,6 +48,35 @@ final class PassTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.state(of: "r", now: t0.addingTimeInterval(10 * 60)), .idle)
     }
 
+    func testAPacedFireIsSpokenOnceAndAnOppositeOneDoesNotSpendTheMonitoredFlow() {
+        var tracker = PassTracker(ledger: PassLedger())
+        tracker.fire("paced", level: .visual, paced: true, now: t0)
+        XCTAssertTrue(tracker.canUpgradePaced("paced"))
+        XCTAssertFalse(tracker.canUpgrade("paced"), "held is another rule")
+        tracker.upgrade("paced")
+        XCTAssertEqual(tracker.ledger.entry(for: "paced")?.level, .full)
+        XCTAssertFalse(tracker.canUpgradePaced("paced"), "once")
+
+        tracker.fire("named", level: .visual, paced: true, now: t0)
+        tracker.clearPaced("named")
+        XCTAssertFalse(tracker.canUpgradePaced("named"))
+
+        tracker.fire("other", level: .visual, opposite: true, now: t0)
+        tracker.markPassed("other", now: t0.addingTimeInterval(20))
+        XCTAssertTrue(tracker.firedOpposite("other"))
+        XCTAssertFalse(tracker.canFire("other", now: t0.addingTimeInterval(60)), "the visual row does not repeat")
+        tracker.fire("other", level: .full, now: t0.addingTimeInterval(120))
+        XCTAssertFalse(tracker.firedOpposite("other"), "the full warning spends the pass")
+    }
+
+    /// passes.json of 0.1.6 has neither `opposite` nor `paced`.
+    func testALedgerWithoutTheNewFieldsDecodes() throws {
+        let json = Data(#"{"entries":[{"id":"a","firedAt":0,"level":"visual","farthestMetres":10}]}"#.utf8)
+        let entry = try XCTUnwrap(JSONDecoder().decode(PassLedger.self, from: json).entry(for: "a"))
+        XCTAssertNil(entry.opposite)
+        XCTAssertNil(entry.paced)
+    }
+
     func testLedgerRoundTripsThroughJSON() throws {
         var ledger = PassLedger()
         ledger.upsert(PassLedger.Entry(id: "a", firedAt: t0, level: .full, farthestMetres: 120, passedAt: t0.addingTimeInterval(40)))
