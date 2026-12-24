@@ -9,8 +9,12 @@ import io.github.geiserx.radares.Fixtures
 import io.github.geiserx.radares.RecordingEvents
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.engine.PassLedger
+import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
+import io.github.geiserx.radares.core.model.Kind
+import io.github.geiserx.radares.core.model.Radar
+import io.github.geiserx.radares.core.model.Role
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -161,5 +165,81 @@ class DriveServiceTest {
         assertEquals(DriveController.State.Driving, controller.state)
         assertTrue("driveResumed" in events.rows)
         assertEquals(0, stops)
+    }
+
+    @Test
+    fun aStaleStillAtRoadSpeedNeitherPausesTheDriveNorEndsTheProbe() {
+        controller.onWake(Wake.Fence)
+        second(1, 15.0, stationary = true)
+        second(2, 15.0, stationary = true)
+        assertTrue(controller.state is DriveController.State.Probing, controller.state.toString())
+        second(3, 15.0, stationary = true)
+        assertEquals(DriveController.State.Driving, controller.state)
+        for (i in 4..60) second(i, 15.0, stationary = true)
+        assertEquals(DriveController.State.Driving, controller.state)
+        assertTrue("drivePaused" !in events.rows, events.rows.toString())
+        assertEquals(0, stops)
+    }
+
+    @Test
+    fun aFalseInVehicleThatNeverMovesEndsAfterThreeMinutes() {
+        controller.onWake(Wake.InVehicle)
+        var last = 0
+        while (controller.state != DriveController.State.Idle && last < 600) {
+            now = now.plusSeconds(1)
+            controller.onFix(fix(0, 0.4))
+            controller.onTick()
+            last++
+        }
+        assertEquals(180, last)
+        assertTrue("driveEnded:never_moved" in events.rows, events.rows.toString())
+        assertEquals(1, stops)
+        assertEquals(1, fences.size, "the next drive has a fence to leave")
+    }
+
+    @Test
+    fun aDriveThatMovedIsNotEndedByTheNeverMovedRule() {
+        controller.onWake(Wake.InVehicle)
+        for (i in 1..10) second(i, 15.0)
+        // Four minutes of a jam: below road speed, not still.
+        for (i in 1..240) second(10 + i, 2.0)
+        assertTrue(events.rows.none { it.startsWith("driveEnded") }, events.rows.toString())
+        assertEquals(0, stops)
+    }
+
+    @Test
+    fun aDriveWithoutAnyFixEnds() {
+        controller.onWake(Wake.InVehicle)
+        for (i in 1..5) second(i, 15.0)
+        var seconds = 0
+        while (controller.driveOn && seconds < 1200) {
+            now = now.plusSeconds(1)
+            controller.onTick()
+            seconds++
+        }
+        assertEquals(600, seconds)
+        assertTrue("driveEnded:no_fixes" in events.rows, events.rows.toString())
+        assertEquals(1, stops)
+    }
+
+    @Test
+    fun theOpenAppSeeingAMovingCarStartsTheDriveAtOnce() {
+        controller.onWake(Wake.Foreground)
+        assertEquals(DriveController.State.Driving, controller.state)
+        assertEquals("wakeup:foreground", events.rows.first())
+    }
+
+    @Test
+    fun aFeedDownloadedMidDriveIsReadFromTheNextFix() {
+        controller.onWake(Wake.InVehicle)
+        val radar = Radar(
+            id = "new", kind = Kind.FIXED, role = Role.POINT, start = Coordinate(start.latitude + 0.009, start.longitude),
+            name = "new", source = "dgt", attribution = "DGT",
+        )
+        for (i in 1..5) second(i, 15.0)
+        assertEquals(null, controller.snapshot.next)
+        controller.replaceStore(RadarStore(listOf(radar)))
+        for (i in 6..60) second(i, 15.0)
+        assertEquals("new", controller.snapshot.next?.id)
     }
 }

@@ -78,6 +78,40 @@ final class HealthReportTests: XCTestCase {
         ])
     }
 
+    /// Off, paused and never armed each say so first, whatever the other rows read; an armed phone has no such row.
+    func testWarningsThatWillNotComeAreTheFirstRow() {
+        XCTAssertNil(warningsOffRow(healthReport(healthy(), locale: Fixtures.es), locale: Fixtures.es))
+
+        var off = healthy()
+        off.warningsEnabled = false
+        XCTAssertEqual(healthReport(off).first?.title, HealthTitles.warnings)
+        XCTAssertEqual(row(HealthTitles.warnings, off).status, .fail)
+        XCTAssertEqual(row(HealthTitles.warnings, off).action, .enableWarnings)
+        XCTAssertEqual(warningsOffRow(healthReport(off, locale: Fixtures.en), locale: Fixtures.en)?.detail, "Warnings are off: the app warns about nothing")
+
+        var paused = healthy()
+        paused.warningsPausedToday = true
+        XCTAssertEqual(row(HealthTitles.warnings, paused).status, .warn)
+        XCTAssertEqual(row(HealthTitles.warnings, paused).action, .resumeWarnings)
+
+        var unarmed = healthy()
+        unarmed.sessionTaken = false
+        unarmed.slcStarted = false
+        XCTAssertEqual(row(HealthTitles.warnings, unarmed).status, .fail, "granted and switched on, yet nothing is armed")
+        unarmed.locationAuthorization = .denied
+        XCTAssertNil(warningsOffRow(healthReport(unarmed, locale: Fixtures.es), locale: Fixtures.es), "the location row says why")
+    }
+
+    func testAnEmptyReportIsNotGreen() {
+        XCTAssertNil(overallStatus([]))
+        XCTAssertEqual(overallStatus(healthReport(healthy())), .ok)
+        var i = healthy()
+        i.motionAuthorization = .denied
+        XCTAssertEqual(overallStatus(healthReport(i)), .warn)
+        i.slcStarted = false
+        XCTAssertEqual(overallStatus(healthReport(i)), .fail)
+    }
+
     func testLocation() {
         var i = healthy()
         XCTAssertEqual(row(HealthTitles.location, i).status, .ok)
@@ -158,6 +192,9 @@ final class HealthReportTests: XCTestCase {
         i.feedFetchedAt = t0.addingTimeInterval(-8 * 86_400)
         XCTAssertEqual(row(HealthTitles.feed, i).status, .fail)
         XCTAssertEqual(row(HealthTitles.feed, i).action, .refreshFeed)
+        i.feedCheckedAt = t0.addingTimeInterval(-3600)
+        XCTAssertEqual(row(HealthTitles.feed, i).status, .ok, "8 days old and confirmed an hour ago by a 304")
+        XCTAssertEqual(row(HealthTitles.feed, i).detail, "4500 radares, hace 1 h")
         i = healthy()
         i.feedFeatureCount = 1999
         XCTAssertEqual(row(HealthTitles.feed, i).status, .fail)
@@ -192,6 +229,10 @@ final class HealthReportTests: XCTestCase {
         XCTAssertEqual(row(HealthTitles.notifications, i).status, .ok)
         i.timeSensitiveSetting = .disabled
         XCTAssertEqual(row(HealthTitles.notifications, i).status, .warn)
+        i.timeSensitiveSetting = .notSupported
+        XCTAssertEqual(row(HealthTitles.notifications, i).status, .warn)
+        XCTAssertFalse(row(HealthTitles.notifications, i).detail.contains("urgentes permitidas"), "iOS offers none to this build")
+        XCTAssertTrue(row(HealthTitles.notifications, i, locale: Fixtures.en).detail.contains("not Time Sensitive"))
         i.notificationAuthorization = .denied
         XCTAssertEqual(row(HealthTitles.notifications, i).status, .fail)
         i.notificationAuthorization = .provisional

@@ -28,6 +28,13 @@
     <!-- The car screen's PlaceListMapTemplate: the host refuses the map template without it. -->
     <uses-permission android:name="androidx.car.app.MAP_TEMPLATES" />
 
+    <!-- Android 11 hides the text-to-speech engine from an app that does not say it uses one. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".RadaresApp"
         android:allowBackup="false"
@@ -48,7 +55,8 @@
             </intent-filter>
         </activity>
 
-        <!-- The drive: 1 Hz location while driving, voice and notifications. Started only by the wake-ups below. -->
+        <!-- The drive: 1 Hz location while driving, voice and notifications. Started by the wake-ups below, or by the
+             map when the car is already moving. -->
         <service
             android:name=".drive.DriveService"
             android:exported="false"

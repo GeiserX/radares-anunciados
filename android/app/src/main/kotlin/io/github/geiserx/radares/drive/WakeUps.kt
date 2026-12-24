@@ -32,6 +32,9 @@ enum class Wake(val wire: String) {
     OnFoot("on_foot"),
     Still("still"),
     Fence("fence"),
+
+    /** The app is open and its own fixes show a moving car. */
+    Foreground("foreground"),
     SelfTest("self_test");
 
     companion object {
@@ -51,6 +54,8 @@ object WakeUps {
     /** Newest transition seen: "IN_VEHICLE:0", "STILL:0", "ON_FOOT:0" and its time. */
     const val KEY_LAST_TRANSITION = "transition.last"
     const val KEY_LAST_TRANSITION_AT = "transition.at"
+    /** When the phone got into the vehicle it is in; absent once it left it or walked. */
+    const val KEY_IN_VEHICLE_AT = "transition.inVehicleAt"
     const val OK = "ok"
 
     fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -130,6 +135,11 @@ object WakeUps {
         prefs(context).edit {
             putString(KEY_LAST_TRANSITION, "$activity:$transition")
             putLong(KEY_LAST_TRANSITION_AT, atMillis)
+            val entered = transition == ActivityTransition.ACTIVITY_TRANSITION_ENTER
+            when (activity) {
+                DetectedActivity.IN_VEHICLE -> if (entered) putLong(KEY_IN_VEHICLE_AT, atMillis) else remove(KEY_IN_VEHICLE_AT)
+                DetectedActivity.ON_FOOT -> if (entered) remove(KEY_IN_VEHICLE_AT)
+            }
         }
     }
 

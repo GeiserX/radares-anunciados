@@ -21,6 +21,23 @@ final class DrivingDetectorTests: XCTestCase {
         XCTAssertEqual(d.ingest(fix(4, speed: 30)), .none)
     }
 
+    /// The platform marks every speed invalid (a cold GPS): the positions say 10 m/s, and that starts the drive.
+    func testADriveStartsFromPositionsWhenTheSpeedIsInvalid() {
+        var moving = DrivingDetector()
+        var signals: [DriveSignal] = []
+        for s in 0..<8 {
+            let at = Geo.destination(from: p, bearingDegrees: 90, metres: Double(s) * 10)
+            signals.append(moving.ingest(makeFix(at, t: t0.addingTimeInterval(Double(s)), speed: nil, course: nil)))
+        }
+        XCTAssertEqual(signals.filter { $0 == .started }.count, 1, "\(signals)")
+
+        var still = DrivingDetector()
+        for s in 0..<60 {
+            let at = Geo.destination(from: p, bearingDegrees: Double(s * 97 % 360), metres: 5)
+            XCTAssertEqual(still.ingest(makeFix(at, t: t0.addingTimeInterval(Double(s)), speed: nil, course: nil)), .none, "GPS wander is not a drive")
+        }
+    }
+
     func testStationaryResetsTheCountAndPausesADrive() {
         var d = DrivingDetector()
         _ = d.ingest(fix(0, speed: 7))

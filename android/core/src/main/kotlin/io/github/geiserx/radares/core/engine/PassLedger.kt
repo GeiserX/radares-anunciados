@@ -29,11 +29,17 @@ data class PassLedger(
     data class Entry(
         val id: String,
         val firedAt: Instant,
-        /// The level it fired at; a radar demoted to visual stays visual for the pass.
+        /// The level it fired at; a radar demoted by the pacing gap may be upgraded once.
         val level: Level = Level.FULL,
         /// Farthest the car has been from the radar since firing, metres.
         val farthestMetres: Double = 0.0,
         val passedAt: Instant? = null,
+        /// Fired for the opposite flow: it never spends the pass of the monitored flow, so the return trip still gets
+        /// its full warning.
+        val opposite: Boolean = false,
+        /// Demoted to `VISUAL` only by the pacing gap, and not named in another radar's sentence: may be upgraded to
+        /// `FULL` once the gap is over.
+        val paced: Boolean = false,
     ) {
         /// Both cooldown conditions hold: the minutes have gone by and the car has been far enough away.
         fun cooldownOver(now: Instant): Boolean =

@@ -12,23 +12,27 @@ import java.time.Instant
 
 enum class DriveSignal { NONE, STARTED, PAUSED, RESUMED, ENDED }
 
-class DrivingDetector {
+/// `phase` is the phase to start in: a drive continued after a process death is already driving.
+class DrivingDetector(phase: Phase = Phase.Idle) {
     sealed class Phase {
         data object Idle : Phase()
         data object Driving : Phase()
         data class Paused(val since: Instant) : Phase()
     }
 
-    var phase: Phase = Phase.Idle
+    var phase: Phase = phase
         private set
     private var fastFixes = 0
     private var slowSince: Instant? = null
+    private val speeds = SpeedEstimator()
 
     fun ingest(fix: Fix): DriveSignal {
-        val speed = fix.speed ?: 0.0
+        val speed = speeds.speed(fix) ?: 0.0
+        // The platform's "still" is minutes late: a fix that moves is never stationary.
+        val stationary = fix.isStationary && speed < Thresholds.stationaryMaxSpeedMps
         when (val p = phase) {
             Phase.Idle -> {
-                if (fix.isStationary) {
+                if (stationary) {
                     fastFixes = 0
                     return DriveSignal.NONE
                 }
@@ -40,7 +44,7 @@ class DrivingDetector {
                 return DriveSignal.STARTED
             }
             Phase.Driving -> {
-                if (fix.isStationary) return pause(fix.timestamp)
+                if (stationary) return pause(fix.timestamp)
                 if (speed < Thresholds.pauseSlowSpeedMps) {
                     val since = slowSince ?: fix.timestamp
                     slowSince = since
@@ -51,7 +55,7 @@ class DrivingDetector {
                 return DriveSignal.NONE
             }
             is Phase.Paused -> {
-                if (fix.isStationary || !(speed >= Thresholds.resumeSpeedMps)) return DriveSignal.NONE
+                if (stationary || !(speed >= Thresholds.resumeSpeedMps)) return DriveSignal.NONE
                 if (fix.timestamp.secondsSince(p.since) < Thresholds.pauseEndMinutes * 60) {
                     phase = Phase.Driving
                     slowSince = null

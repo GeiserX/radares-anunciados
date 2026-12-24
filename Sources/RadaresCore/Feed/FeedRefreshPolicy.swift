@@ -16,7 +16,7 @@ public struct FeedRefreshPolicy: Sendable {
 
     public init() {}
 
-    /// Hours the feed may be old before `trigger` asks for it again; nil means always.
+    /// Hours since the feed was last known to be current (`FeedMeta.currentAsOf`, a 304 included) before `trigger` asks for it again; nil means always.
     public static func maxAgeHours(for trigger: Trigger) -> Double? {
         switch trigger {
         case .foreground: Thresholds.refreshForegroundHours
@@ -28,7 +28,7 @@ public struct FeedRefreshPolicy: Sendable {
 
     public func shouldRefresh(meta: FeedMeta, now: Date, trigger: Trigger) -> Bool {
         guard let hours = Self.maxAgeHours(for: trigger) else { return true }
-        guard let fetchedAt = meta.fetchedAt else { return true }
-        return now.timeIntervalSince(fetchedAt) >= hours * 3600
+        guard let currentAsOf = meta.currentAsOf else { return true }
+        return now.timeIntervalSince(currentAsOf) >= hours * 3600
     }
 }

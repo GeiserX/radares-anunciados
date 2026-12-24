@@ -15,7 +15,11 @@ import io.github.geiserx.radares.health.AppEvents
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.IOException
 import java.time.Instant
+
+/** What one refresh did. `RETRY` is a failure that may pass by itself (no network, a server error). */
+enum class RefreshResult { NOT_DUE, UNCHANGED, UPDATED, FAILED, RETRY }
 
 class FeedRepository(
     private val files: FeedStore,
@@ -49,24 +53,34 @@ class FeedRepository(
      */
     fun <T> exclusive(block: () -> T): T = synchronized(lock) { block() }
 
-    fun refreshIfNeeded(trigger: FeedRefreshPolicy.Trigger): Boolean {
-        if (!FeedRefreshPolicy.shouldRefresh(files.readMeta(), clock(), trigger)) return false
-        refresh()
-        return true
+    fun refreshIfNeeded(trigger: FeedRefreshPolicy.Trigger): Boolean = refreshIfDue(trigger) != RefreshResult.NOT_DUE
+
+    /** `countFailure` false: a retry of the same run, which must not count as another failure in Estado. */
+    fun refreshIfDue(trigger: FeedRefreshPolicy.Trigger, countFailure: Boolean = true): RefreshResult {
+        if (!FeedRefreshPolicy.shouldRefresh(files.readMeta(), clock(), trigger)) return RefreshResult.NOT_DUE
+        return download(countFailure)
     }
 
     /** One conditional GET; returns true when a new body was installed. */
-    fun refresh(): Boolean = synchronized(lock) {
+    fun refresh(): Boolean = download(countFailure = true) == RefreshResult.UPDATED
+
+    private fun download(countFailure: Boolean): RefreshResult = synchronized(lock) {
         var meta = files.readMeta()
         val now = clock()
         // Without a feed on disk an ETag would get a 304 and nothing to keep.
         val etag = if (files.hasFeed()) meta.etag else null
+        val fetched = try {
+            client.fetch(etag)
+        } catch (e: Exception) {
+            fail(meta, "${e.javaClass.simpleName}: ${e.message}", now, countFailure)
+            return@synchronized if (isTransient(e)) RefreshResult.RETRY else RefreshResult.FAILED
+        }
         try {
-            when (val fetched = client.fetch(etag)) {
+            when (fetched) {
                 FeedFetch.NotModified -> {
                     files.writeMeta(meta.copy(checkedAt = now, lastError = null, consecutiveFailures = 0))
                     events.feedChecked(etag, notModified = true)
-                    false
+                    RefreshResult.UNCHANGED
                 }
                 is FeedFetch.Updated -> when (val v = FeedValidator.validate(fetched.body)) {
                     is FeedValidation.Valid -> {
@@ -79,19 +93,23 @@ class FeedRepository(
                         files.writeMeta(meta)
                         events.feedChecked(fetched.etag, notModified = false)
                         events.feedUpdated(v.feed.radars.size, fetched.etag)
-                        true
+                        RefreshResult.UPDATED
                     }
-                    is FeedValidation.Invalid -> fail(meta, v.error.toString(), now)
+                    is FeedValidation.Invalid -> fail(meta, v.error.toString(), now, countFailure)
                 }
             }
         } catch (e: Exception) {
-            fail(meta, "${e.javaClass.simpleName}: ${e.message}", now)
+            fail(meta, "${e.javaClass.simpleName}: ${e.message}", now, countFailure)
         }
     }
 
-    private fun fail(meta: FeedMeta, message: String, now: Instant): Boolean {
-        files.writeMeta(meta.copy(checkedAt = now, lastError = message.take(300), consecutiveFailures = meta.consecutiveFailures + 1))
+    private fun fail(meta: FeedMeta, message: String, now: Instant, count: Boolean): RefreshResult {
+        files.writeMeta(meta.copy(checkedAt = now, lastError = message.take(300), consecutiveFailures = meta.consecutiveFailures + if (count) 1 else 0))
         events.feedFailed(message.take(300))
-        return false
+        return RefreshResult.FAILED
     }
+
+    /** No network, a timeout, or a server that says to come back; a 404 stays a 404. */
+    private fun isTransient(e: Exception): Boolean =
+        if (e is FeedHttpException) e.status >= 500 || e.status == 408 || e.status == 429 else e is IOException
 }

@@ -8,9 +8,13 @@
 // across relaunches, but not across every reinstall or reboot before first unlock).
 //
 // Significant change delivers the cached position right after `startMonitoringSignificantLocationChanges()` on
-// every launch ("the first event to be delivered is usually the most recently cached location event"). On a launch
-// the user made that delivery is not movement: it is handed over as the initial fix (for the fence), never as a
-// wake-up. On a launch iOS made for a location event it is the event and wakes as usual.
+// every launch ("the first event to be delivered is usually the most recently cached location event"). The deprecated
+// location launch key cannot tell the two apart: iOS does not promise it for every relaunch. So the first delivery is
+// judged by itself (`LocationRules.isCachedDelivery`): with a scene in front, old, or where the car was parked, it is
+// the initial fix (for the fence); anything else is movement and wakes. A wrong wake costs one short probe, a wrong
+// discard costs the whole drive.
+//
+// The monitor's event loop restarts itself when it ends: without it the fence would still fire and nobody would hear it.
 //
 // A main-actor class, not an actor: CLLocationManager delivers its delegate callbacks on the thread that created
 // it, and that thread needs a run loop, so the manager lives on the main thread. CLMonitor is an actor of its own.
@@ -18,6 +22,7 @@
 import CoreLocation
 import Foundation
 import RadaresCore
+import UIKit
 import os
 
 @MainActor
@@ -44,12 +49,13 @@ public final class WakeUps {
     private let slcDelegate: SLCDelegate
     private var monitor: CLMonitor?
     private var monitorTask: Task<Void, Never>?
+    /// One start at a time: Core Location asserts on two monitors of the same name.
+    private var starting: Task<Void, Never>?
+    /// A scene is in front, or on its way there: `.background` only when iOS runs the app on its own.
+    private let isForeground: @MainActor () -> Bool
     /// The next significant-change delivery is the cached position of a user launch: an initial fix, not a wake.
     private var initialDeliveryPending = false
     private var slcStartedAt = Date()
-    /// A cached delivery lands within a moment of the start; a delivery later than this on a device with nothing
-    /// cached is real movement and wakes as usual.
-    static let initialDeliveryWindowSeconds: TimeInterval = 5
 
     /// Health inputs (design 6, rows "Valla de aparcamiento" and "Cambio significativo").
     public private(set) var slcStarted = false
@@ -57,13 +63,17 @@ public final class WakeUps {
     public private(set) var lastParkedFlags: [String] = []
     public private(set) var lastSlcDelivery: Date?
     public private(set) var fenceCenter: Coordinate?
+    /// The fence reported its exit and was not armed again since: it will not fire a second time.
+    public private(set) var parkedFenceSpent = false
 
     public init(
         onMonitorEvent: @escaping @Sendable (MonitorEvent) async -> Void,
         onSignificantChange: @escaping @Sendable (Fix) async -> Void,
         onInitialFix: @escaping @Sendable (Fix) async -> Void = { _ in },
-        onAuthorizationChange: @escaping @Sendable (CLAuthorizationStatus) async -> Void
+        onAuthorizationChange: @escaping @Sendable (CLAuthorizationStatus) async -> Void,
+        isForeground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState != .background }
     ) {
+        self.isForeground = isForeground
         self.onMonitorEvent = onMonitorEvent
         self.onSignificantChange = onSignificantChange
         self.onInitialFix = onInitialFix
@@ -73,25 +83,23 @@ public final class WakeUps {
         slcManager.delegate = slcDelegate
     }
 
-    /// The next delivery is the cached position of a start on a user launch, not movement.
+    /// The next delivery may be the cached position of a start: `significantChange` judges it.
     func expectInitialDelivery(at now: Date = Date()) {
         initialDeliveryPending = true
         slcStartedAt = now
     }
 
-    /// Every delivery of the significant-change manager. The first one after a start on a user launch is the
-    /// cached position (`initialDeliveryPending`) when it is older than the start or lands within
-    /// `initialDeliveryWindowSeconds` of it: kept as the initial fix, not logged or probed as a wake-up. A first
-    /// delivery later than that (a device with nothing cached) is movement.
-    func significantChange(_ fix: Fix, receivedAt now: Date = Date()) async {
+    /// Every delivery of the significant-change manager. The first one after a start may be the cached position
+    /// (`LocationRules.isCachedDelivery`): kept as the initial fix, not logged or probed as a wake-up.
+    func significantChange(_ fix: Fix) async {
         if initialDeliveryPending {
             initialDeliveryPending = false
-            if fix.timestamp < slcStartedAt || now.timeIntervalSince(slcStartedAt) < Self.initialDeliveryWindowSeconds {
+            if LocationRules.isCachedDelivery(fix, startedAt: slcStartedAt, foreground: isForeground(), fenceCenter: fenceCenter) {
                 logger.info("significant change: initial cached delivery, kept as the first fix, not a wake-up")
                 await onInitialFix(fix)
                 return
             }
-            logger.info("significant change: first delivery is late and fresh, a wake")
+            logger.info("significant change: the first delivery is recent and away from the fence, a wake")
         }
         lastSlcDelivery = fix.timestamp
         await onSignificantChange(fix)
@@ -101,6 +109,8 @@ public final class WakeUps {
 
     public var authorizationStatus: CLAuthorizationStatus { slcManager.authorizationStatus }
     public var accuracyAuthorization: CLAccuracyAuthorization { slcManager.accuracyAuthorization }
+    /// The last position Core Location has for the app, whoever asked for it; its timestamp says how old it is.
+    public var lastKnownFix: Fix? { slcManager.location.map { DriveSession.fix(from: $0, isStationary: false) } }
 
     /// When In Use first; once granted, Always. Apple prompts for Always at once when When In Use was just granted,
     /// so the chain lives in the delegate: a change to `.authorizedWhenInUse` while the goal is Always asks again.
@@ -120,27 +130,49 @@ public final class WakeUps {
 
     /// Every launch: recreate the monitor by name, iterate its events, re-add the parked condition if it was lost,
     /// start significant change. `fenceCenter` is the last persisted fence position (nil before the first fix).
-    /// `expectCachedDelivery` is true on a launch the user made: the first delivery is then the cached position.
+    /// `expectCachedDelivery` is false only when iOS said it launched the app for a location event: the first delivery
+    /// is then that event. Callers may overlap (launch, foreground, a permission granted): the second waits for the first.
     public func start(fenceCenter: Coordinate?, expectCachedDelivery: Bool = false) async {
-        self.fenceCenter = fenceCenter
+        if let starting {
+            await starting.value
+            return
+        }
+        let task = Task { await self.startNow(fenceCenter: fenceCenter, expectCachedDelivery: expectCachedDelivery) }
+        starting = task
+        await task.value
+        starting = nil
+    }
+
+    private func startNow(fenceCenter: Coordinate?, expectCachedDelivery: Bool) async {
+        if let fenceCenter { self.fenceCenter = fenceCenter }
         if !slcStarted {
             if expectCachedDelivery { expectInitialDelivery() }
             slcManager.startMonitoringSignificantLocationChanges()
             slcStarted = true
-            logger.info("significant change started, initial delivery \(expectCachedDelivery ? "expected" : "is a wake", privacy: .public)")
+            logger.info("significant change started, initial delivery \(expectCachedDelivery ? "judged" : "is a wake", privacy: .public)")
         }
-        guard monitor == nil else { return }
-        let monitor = await CLMonitor(Self.monitorName)
-        self.monitor = monitor
+        // One monitor object per process: the "Avisos" switch removes the condition and puts it back.
+        let monitor: CLMonitor
+        if let existing = self.monitor {
+            monitor = existing
+        } else {
+            monitor = await CLMonitor(Self.monitorName)
+            self.monitor = monitor
+        }
         let identifiers = await monitor.identifiers
         parkedConditionPresent = identifiers.contains(Self.parkedIdentifier)
         logger.info("monitor \(Self.monitorName, privacy: .public) identifiers \(identifiers, privacy: .public)")
-        if !parkedConditionPresent, let fenceCenter {
+        if !parkedConditionPresent, let fenceCenter = self.fenceCenter {
             await add(center: fenceCenter)
             logger.info("parked condition re-added at launch")
+        } else if parkedConditionPresent, let record = await monitor.record(for: Self.parkedIdentifier) {
+            // The exit already happened, in an earlier process or as the reason of this launch.
+            parkedFenceSpent = record.lastEvent.state == .unsatisfied
         }
-        monitorTask = Task { [weak self] in
-            await self?.iterateEvents(monitor)
+        if monitorTask == nil {
+            monitorTask = Task { [weak self] in
+                await self?.watchEvents(monitor)
+            }
         }
     }
 
@@ -148,6 +180,7 @@ public final class WakeUps {
     public func rearmFence(at center: Coordinate) async {
         guard let monitor else {
             fenceCenter = center
+            parkedFenceSpent = false
             return
         }
         if await monitor.identifiers.contains(Self.parkedIdentifier) {
@@ -158,16 +191,15 @@ public final class WakeUps {
 
     /// The "Avisos" switch off: no fence, no significant change. The way out of every state the app adds.
     public func stop() async {
+        await starting?.value
         slcManager.stopMonitoringSignificantLocationChanges()
         slcStarted = false
         initialDeliveryPending = false
-        monitorTask?.cancel()
-        monitorTask = nil
         if let monitor, await monitor.identifiers.contains(Self.parkedIdentifier) {
             await monitor.remove(Self.parkedIdentifier)
         }
         parkedConditionPresent = false
-        monitor = nil
+        parkedFenceSpent = false
         logger.info("wake-ups stopped")
     }
 
@@ -179,8 +211,21 @@ public final class WakeUps {
         )
         await monitor.add(condition, identifier: Self.parkedIdentifier, assuming: .satisfied)
         fenceCenter = center
+        parkedFenceSpent = false
         parkedConditionPresent = await monitor.identifiers.contains(Self.parkedIdentifier)
         logger.info("parked fence armed, radius \(Thresholds.fenceRadiusM, privacy: .public) m, present \(self.parkedConditionPresent, privacy: .public)")
+    }
+
+    /// Iterates the monitor's events for the life of the process; a loop that ends or throws starts again after a wait.
+    private func watchEvents(_ monitor: CLMonitor) async {
+        var attempt = 0
+        while !Task.isCancelled {
+            let startedAt = Date()
+            await iterateEvents(monitor)
+            attempt = Date().timeIntervalSince(startedAt) > Thresholds.streamRetryMaxSeconds ? 1 : attempt + 1
+            logger.error("monitor event loop left, attempt \(attempt, privacy: .public) to restart it")
+            try? await Task.sleep(for: LocationRules.retryDelay(attempt: attempt))
+        }
     }
 
     private func iterateEvents(_ monitor: CLMonitor) async {
@@ -196,6 +241,7 @@ public final class WakeUps {
                 )
                 if reduced.identifier == Self.parkedIdentifier {
                     lastParkedFlags = reduced.flags
+                    if event.state == .unsatisfied { parkedFenceSpent = true }
                 }
                 logger.info("monitor event \(reduced.identifier, privacy: .public) \(reduced.state, privacy: .public) flags \(reduced.flags, privacy: .public)")
                 await onMonitorEvent(reduced)

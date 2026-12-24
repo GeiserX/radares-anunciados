@@ -10,7 +10,7 @@ public struct FeedMeta: Sendable, Codable, Hashable {
     public var lastModified: String?
     /// When a 200 body was last stored.
     public var fetchedAt: Date?
-    /// When the server was last asked (200 or 304).
+    /// When the server last answered that this body is the current one (200 or 304). A failed attempt never moves it.
     public var checkedAt: Date?
     public var featureCount: Int
     public var countsByKind: [Kind: Int]
@@ -42,5 +42,12 @@ public struct FeedMeta: Sendable, Codable, Hashable {
         self.countsByKind = countsByKind
         self.lastError = lastError
         self.consecutiveFailures = consecutiveFailures
+    }
+
+    /// When the stored radars were last known to be the published ones: stored then, or confirmed by a 304 later. Nil
+    /// without a stored body, whatever was asked.
+    public var currentAsOf: Date? {
+        guard let fetchedAt else { return nil }
+        return max(fetchedAt, checkedAt ?? fetchedAt)
     }
 }

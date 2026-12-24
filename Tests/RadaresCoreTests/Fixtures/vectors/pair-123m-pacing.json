@@ -1,6 +1,6 @@
 {
  "name": "pair-123m-pacing",
- "description": "Two fixed radars 123 m apart on the EI-600 at 90 km/h: the first is spoken, the second fires 5 s later inside the 8 s pacing gap and is visual only.",
+ "description": "Two fixed radars 123 m apart on the EI-600 at 90 km/h: the first is spoken, the second fires 5 s later inside the 8 s pacing gap and is visual, then spoken once when the gap is over.",
  "locale": "es-ES",
  "fixes": [
   {
@@ -896,6 +896,16 @@
    "tolerance": 40,
    "late": false,
    "opposite": false
+  },
+  {
+   "kind": "warn",
+   "level": "full",
+   "radar": "dgt-CABINACINEMOMETRO_120647",
+   "distance": 532.9,
+   "tolerance": 40,
+   "late": false,
+   "opposite": false,
+   "spoken": "Radar fijo a 550 metros."
   },
   {
    "kind": "passed",

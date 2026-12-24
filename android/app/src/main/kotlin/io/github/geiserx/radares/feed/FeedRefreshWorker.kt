@@ -38,14 +38,17 @@ class FeedRefreshWorker(context: Context, params: WorkerParameters) : CoroutineW
         graph.prefs.edit { putLong(AppGraph.KEY_LAST_REFRESH_RUN, System.currentTimeMillis()) }
         graph.installSnapshotIfNeeded()
         graph.feed.loadIfNeeded()
-        graph.feed.refreshIfNeeded(FeedRefreshPolicy.Trigger.BACKGROUND)
+        val result = graph.feed.refreshIfDue(FeedRefreshPolicy.Trigger.BACKGROUND, countFailure = runAttemptCount == 0)
         graph.log.bgTaskRan(expired = false)
+        // WorkManager waits longer before each attempt; after the last one the next six-hour run takes over.
+        if (result == RefreshResult.RETRY && runAttemptCount < MAX_RETRIES) return Result.retry()
         postHealthNoticeIfRed(applicationContext, graph)
         return Result.success()
     }
 
     companion object {
         const val NAME = "feed-refresh"
+        const val MAX_RETRIES = 4
 
         fun schedule(context: Context) {
             val request = PeriodicWorkRequestBuilder<FeedRefreshWorker>(Thresholds.refreshBackgroundHours.toLong(), TimeUnit.HOURS)

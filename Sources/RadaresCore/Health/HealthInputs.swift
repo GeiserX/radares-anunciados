@@ -16,6 +16,10 @@ public struct HealthItem: Sendable, Codable, Hashable, Identifiable {
         case openSettings
         case refreshFeed
         case openOnboarding
+        /// Turns the "Avisos" switch back on.
+        case enableWarnings
+        /// Lifts "Pausar hoy".
+        case resumeWarnings
     }
 
     public var status: Status
@@ -75,6 +79,12 @@ public struct HealthInputs: Sendable, Codable, Hashable {
 
     public var now: Date
 
+    // Avisos
+    /// The "Avisos" switch.
+    public var warningsEnabled: Bool
+    /// "Pausar hoy" is on: wake-ups are ignored until midnight.
+    public var warningsPausedToday: Bool
+
     // Ubicación
     public var locationAuthorization: LocationAuthorization
     public var preciseLocation: Bool
@@ -101,6 +111,8 @@ public struct HealthInputs: Sendable, Codable, Hashable {
 
     // Datos
     public var feedFetchedAt: Date?
+    /// The last time the server confirmed the stored feed is the published one (a 304 included).
+    public var feedCheckedAt: Date?
     public var feedFeatureCount: Int
     public var feedConsecutiveFailures: Int
 
@@ -139,6 +151,8 @@ public struct HealthInputs: Sendable, Codable, Hashable {
 
     public init(
         now: Date = Date(),
+        warningsEnabled: Bool = true,
+        warningsPausedToday: Bool = false,
         locationAuthorization: LocationAuthorization = .notDetermined,
         preciseLocation: Bool = true,
         sessionDiagnostics: SessionDiagnostics = SessionDiagnostics(),
@@ -152,6 +166,7 @@ public struct HealthInputs: Sendable, Codable, Hashable {
         lastSlcDelivery: Date? = nil,
         lastDriveEnded: Date? = nil,
         feedFetchedAt: Date? = nil,
+        feedCheckedAt: Date? = nil,
         feedFeatureCount: Int = 0,
         feedConsecutiveFailures: Int = 0,
         backgroundRefresh: BackgroundRefreshStatus = .available,
@@ -171,6 +186,8 @@ public struct HealthInputs: Sendable, Codable, Hashable {
         lastDriveHadLateAlert: Bool = false
     ) {
         self.now = now
+        self.warningsEnabled = warningsEnabled
+        self.warningsPausedToday = warningsPausedToday
         self.locationAuthorization = locationAuthorization
         self.preciseLocation = preciseLocation
         self.sessionDiagnostics = sessionDiagnostics
@@ -184,6 +201,7 @@ public struct HealthInputs: Sendable, Codable, Hashable {
         self.lastSlcDelivery = lastSlcDelivery
         self.lastDriveEnded = lastDriveEnded
         self.feedFetchedAt = feedFetchedAt
+        self.feedCheckedAt = feedCheckedAt
         self.feedFeatureCount = feedFeatureCount
         self.feedConsecutiveFailures = feedConsecutiveFailures
         self.backgroundRefresh = backgroundRefresh

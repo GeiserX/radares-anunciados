@@ -24,11 +24,12 @@ public struct DrivingDetector: Sendable {
     public private(set) var phase: Phase = .idle
     private var fastFixes = 0
     private var slowSince: Date?
+    private var speeds = SpeedEstimator()
 
     public init() {}
 
     public mutating func ingest(_ fix: Fix) -> DriveSignal {
-        let speed = fix.speed ?? 0
+        let speed = speeds.speed(for: fix) ?? 0
         switch phase {
         case .idle:
             if fix.isStationary {

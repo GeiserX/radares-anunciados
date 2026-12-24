@@ -64,12 +64,14 @@ public struct StretchTracker: Sendable {
     }
 
     /// One fix. `candidates` are the lines the engine allows to enter (alertable, not fired or cooling down).
+    /// `fullOnly` names the candidates already shown for the opposite flow: they may only be entered, not shown again.
     public mutating func ingest(
         _ fix: Fix,
         courseDegrees: Double?,
         warnDistance: Double,
         speedMps: Double?,
         candidates: [Radar],
+        fullOnly: Set<String> = [],
         roads: RoadGeometry? = nil,
         now: Date
     ) -> Change? {
@@ -197,7 +199,7 @@ public struct StretchTracker: Sendable {
                 if let bearing = radar.bearing, !(radar.bidirectional || radar.role == .mobileCorridor) {
                     approach.directionMatch = ApproachEvaluator.matchesDirection(angleOff: Geo.angleDiff(course, bearing))
                 }
-                guard let level = approach.level else { continue }
+                guard let level = approach.level, level == .full || !fullOnly.contains(radar.id) else { continue }
                 if level == .full {
                     enter(radar, from: g.gate, to: g.far, speedMps: speedMps, at: fix.coordinate, now: now)
                 }
@@ -218,7 +220,7 @@ public struct StretchTracker: Sendable {
                 previousDistances: previous[radar.id] ?? [],
                 warnDistance: warnDistance
             )
-            guard let level = approach.level else { continue }
+            guard let level = approach.level, level == .full || !fullOnly.contains(radar.id) else { continue }
             guard Geo.angleDiff(course, Geo.bearing(from: near, to: far)) <= Thresholds.stretchEntryDeg else { continue }
             if level == .full {
                 enter(radar, from: near, to: far, speedMps: speedMps, at: fix.coordinate, now: now)

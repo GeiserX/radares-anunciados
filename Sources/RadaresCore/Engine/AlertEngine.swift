@@ -10,17 +10,19 @@
 import Foundation
 
 public final class AlertEngine {
-    private let store: RadarStore
+    private var store: RadarStore
     /// The road sidecar (design 5.5); nil, or a radar without an entry, runs the straight-line rules unchanged.
-    private let roads: RoadGeometry?
+    private var roads: RoadGeometry?
     private let now: @Sendable () -> Date
     private let locale: Locale
 
     private var passes: PassTracker
     private var stretches: StretchTracker
     private var previousFix: Fix?
-    /// The fixes of the last Thresholds.courseFallbackWindowSeconds, oldest first: the baseline of a derived course.
+    /// The fixes of the baseline window (`courseWindow`), oldest first: the baseline of a derived course.
     private var recentFixes: [Fix] = []
+    /// Derives the speed of a fix the platform gave none for.
+    private var speedEstimator = SpeedEstimator()
     /// Last valid speeds, oldest first, at most Thresholds.speedMedianFixes.
     private var speeds: [Double] = []
     /// Distances to each point candidate on earlier fixes since it entered the band (first kept, tail bounded).
@@ -43,7 +45,7 @@ public final class AlertEngine {
     public private(set) var lastStretchExitReason: StretchExitReason?
 
     /// How a point fires on this fix: as today, held silent (off its road), hidden (opposite flow, high
-    /// confidence), or the one upgrade of a held fire.
+    /// confidence), or the one upgrade of a held or paced fire.
     private enum Fire {
         case normal
         case held
@@ -92,18 +94,33 @@ public final class AlertEngine {
         return s
     }
 
+    /// A fresh feed or sidecar mid-drive: the radars change, what already fired, the stretch the car is inside and the
+    /// approach histories stay, so nothing is said twice. A fired radar the new feed no longer has is closed silently.
+    public func replace(store: RadarStore, roads: RoadGeometry?) {
+        self.store = store
+        self.roads = roads
+        // A match remembers which polyline it was on; a new sidecar may order them differently.
+        roadHistories = [:]
+        let t = recentFixes.last?.timestamp ?? now()
+        for id in passes.firedIds where store.radar(id: id) == nil && stretches.inside?.radar.id != id {
+            passes.markPassed(id, now: t)
+            passing.removeValue(forKey: id)
+        }
+    }
+
     // MARK: Ingest
 
     public func ingest(_ fix: Fix) -> [AlertEvent] {
         let t = fix.timestamp
         var events: [AlertEvent] = []
 
-        recentFixes.removeAll { t.timeIntervalSince($0.timestamp) > Thresholds.courseFallbackWindowSeconds }
+        let window = Self.courseWindow(interval: previousFix.map { t.timeIntervalSince($0.timestamp) })
+        recentFixes.removeAll { t.timeIntervalSince($0.timestamp) > window }
         let course = courseInUse(fix)
         recentFixes.append(fix)
         previousFix = fix
 
-        if let s = fix.speed, s >= 0 {
+        if let s = speedEstimator.speed(for: fix) {
             speeds.append(s)
             if speeds.count > Thresholds.speedMedianFixes { speeds.removeFirst(speeds.count - Thresholds.speedMedianFixes) }
         }
@@ -127,8 +144,10 @@ public final class AlertEngine {
         }
 
         // Stretches first: an entry is one event, an exit another, never both on one fix.
-        let lines = candidates.filter { $0.isLine && passes.canFire($0.id, now: t) }
-        if let change = stretches.ingest(fix, courseDegrees: course, warnDistance: warn, speedMps: median, candidates: lines, roads: roads, now: t) {
+        // A section shown for the opposite flow may still be entered on the way back (`fullOnly`).
+        let shownOpposite = Set(candidates.filter { $0.isLine && !passes.canFire($0.id, now: t) && passes.firedOpposite($0.id) }.map(\.id))
+        let lines = candidates.filter { $0.isLine && (passes.canFire($0.id, now: t) || shownOpposite.contains($0.id)) }
+        if let change = stretches.ingest(fix, courseDegrees: course, warnDistance: warn, speedMps: median, candidates: lines, fullOnly: shownOpposite, roads: roads, now: t) {
             switch change {
             case .entered(let radar, _, let approach, let level, let remaining):
                 if level == .full {
@@ -141,7 +160,7 @@ public final class AlertEngine {
                     let phrase = remaining.map { Phrasing.makeJoined(draft, remainingMetres: $0, locale: locale) } ?? Phrasing.make(draft, locale: locale)
                     events.append(withPhrase(draft, phrase: phrase))
                 } else {
-                    passes.fire(radar.id, level: .visual, now: t)
+                    passes.fire(radar.id, level: .visual, opposite: true, now: t)
                     passing[radar.id] = PassWatch(minDistance: approach.distanceMetres, lastDistance: approach.distanceMetres, opposite: true)
                     let content = radarContent(radar, phase: .alert, distance: approach.distanceMetres, median: median, opposite: true, at: t)
                     events.append(AlertEvent(kind: .warn(.visual), radar: radar, distance: approach.distanceMetres, late: approach.late, crossTrackMetres: approach.crossTrackMetres, phrase: nil, content: content))
@@ -187,6 +206,14 @@ public final class AlertEngine {
             }
 
             guard let course else { continue }
+            func straightLine() -> Approach {
+                ApproachEvaluator.evaluate(gate: radar.start, bearing: radar.bearing, bidirectional: radar.bidirectional, fix: fix, courseDegrees: course, previousDistances: previous, warnDistance: warn)
+            }
+            /// Clearly off the radar's road, or matched to it a fix or two ago: the straight line does not speak now.
+            var roadSaysWait: Bool {
+                guard approaches != nil else { return false }
+                return (offRoadRuns[radar.id] ?? 0) >= Thresholds.roadOffFixes || (sinceRoadMatch[radar.id].map { $0 < Thresholds.roadOffFixes } ?? false)
+            }
             if passes.canFire(radar.id, now: t) {
                 if let match = roadMatches[radar.id] {
                     let approach = match.approach
@@ -199,7 +226,7 @@ public final class AlertEngine {
                     }
                     continue
                 }
-                let approach = ApproachEvaluator.evaluate(gate: radar.start, bearing: radar.bearing, bidirectional: radar.bidirectional, fix: fix, courseDegrees: course, previousDistances: previous, warnDistance: warn)
+                let approach = straightLine()
                 switch approach.level {
                 case .full?:
                     let offRoad = approaches != nil && (offRoadRuns[radar.id] ?? 0) >= Thresholds.roadOffFixes
@@ -218,6 +245,18 @@ public final class AlertEngine {
                 }
             } else if passes.canUpgrade(radar.id), let match = roadMatches[radar.id], match.approach.level == .full {
                 fires.append((radar, match.approach, .upgrade))
+            } else if passes.firedOpposite(radar.id) || passes.canUpgradePaced(radar.id) {
+                // Only a full approach counts here. Shown for the other flow before: this is the monitored one, a new
+                // warning. Demoted by the pacing gap: the same warning, spoken once the gap is over.
+                let approach: Approach
+                if let match = roadMatches[radar.id] {
+                    approach = match.approach
+                } else if !roadSaysWait {
+                    approach = straightLine()
+                } else {
+                    continue
+                }
+                if approach.level == .full { fires.append((radar, approach, passes.firedOpposite(radar.id) ? .normal : .upgrade)) }
             }
         }
         histories = histories.filter { seen.contains($0.key) }
@@ -233,28 +272,38 @@ public final class AlertEngine {
         var fired: [(Radar, Approach, Level, Fire)] = []
         for (radar, approach, kind) in fires {
             var level = kind == .held || kind == .hidden ? .visual : (approach.level ?? .visual)
+            var paced = false, namedInTheSentence = false
             if level == .full {
                 if approach.distanceMetres < Thresholds.noVoiceBelowM {
                     level = .visual
                 } else if let last = lastSpokenAt, t.timeIntervalSince(last) < Thresholds.pacingSeconds {
                     level = .visual
+                    paced = true
                 } else if spoken != nil {
                     level = .visual
-                    if second == nil { second = approach.distanceMetres }
+                    if second == nil {
+                        second = approach.distanceMetres
+                        namedInTheSentence = true
+                    } else {
+                        paced = true
+                    }
                 } else {
                     spoken = (radar, approach)
                 }
             }
             switch kind {
             case .upgrade:
-                guard level == .full else { continue }
+                guard level == .full else {
+                    if namedInTheSentence { passes.clearPaced(radar.id) }
+                    continue
+                }
                 passes.upgrade(radar.id)
             case .held:
                 passes.fire(radar.id, level: .visual, held: true, now: t)
             case .hidden:
-                passes.fire(radar.id, level: .visual, hidden: true, now: t)
+                passes.fire(radar.id, level: .visual, hidden: true, opposite: true, now: t)
             case .normal:
-                passes.fire(radar.id, level: level, now: t)
+                passes.fire(radar.id, level: level, opposite: !approach.directionMatch, paced: paced, now: t)
             }
             passing[radar.id] = PassWatch(minDistance: approach.distanceMetres, lastDistance: approach.distanceMetres, opposite: !approach.directionMatch)
             fired.append((radar, approach, level, kind))
@@ -342,6 +391,7 @@ public final class AlertEngine {
         offRoadRuns = [:]
         sinceRoadMatch = [:]
         speeds = []
+        speedEstimator = SpeedEstimator()
         previousFix = nil
         recentFixes = []
         lastSpokenAt = nil
@@ -353,10 +403,17 @@ public final class AlertEngine {
 
     // MARK: Course (design 2.3)
 
+    /// How far back the baseline of a derived course may be: courseFallbackWindowSeconds at one fix a second, and
+    /// courseFallbackIntervals fix intervals when they come further apart, up to courseFallbackMaxWindowSeconds.
+    static func courseWindow(interval: TimeInterval?) -> TimeInterval {
+        let scaled = (interval ?? 0) * Thresholds.courseFallbackIntervals
+        return max(Thresholds.courseFallbackWindowSeconds, min(Thresholds.courseFallbackMaxWindowSeconds, scaled))
+    }
+
     /// The platform course at road speed; the platform course when the platform marked the speed invalid but the car
-    /// moved at road speed since the previous fix; else the heading from the most recent fix of the last
-    /// courseFallbackWindowSeconds at least courseFallbackMinM behind; else nothing (nothing fires, the card shows
-    /// the nearest radar as "cerca").
+    /// moved at road speed since the previous fix; else the heading from the most recent fix of the baseline window at
+    /// least courseFallbackMinM behind and courseMinSpeedMps away in time; else nothing (nothing fires, the card
+    /// shows the nearest radar as "cerca").
     private func courseInUse(_ fix: Fix) -> Double? {
         if let c = fix.course, (fix.speed ?? 0) >= Thresholds.courseMinSpeedMps {
             return c
@@ -367,7 +424,11 @@ public final class AlertEngine {
                 return c
             }
         }
-        if let baseline = recentFixes.last(where: { Geo.distance($0.coordinate, fix.coordinate) >= Thresholds.courseFallbackMinM }) {
+        if let baseline = recentFixes.last(where: {
+            let seconds = fix.timestamp.timeIntervalSince($0.timestamp)
+            let floor = max(Thresholds.courseFallbackMinM, seconds > Thresholds.courseFallbackWindowSeconds ? Thresholds.courseMinSpeedMps * seconds : 0)
+            return Geo.distance($0.coordinate, fix.coordinate) >= floor
+        }) {
             return Geo.bearing(from: baseline.coordinate, to: fix.coordinate)
         }
         return nil

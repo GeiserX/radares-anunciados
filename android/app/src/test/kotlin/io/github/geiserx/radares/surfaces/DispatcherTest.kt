@@ -11,6 +11,8 @@ import io.github.geiserx.radares.FakeSpeaker
 import io.github.geiserx.radares.Fixtures
 import io.github.geiserx.radares.RecordingEvents
 import io.github.geiserx.radares.core.engine.AlertEngine
+import io.github.geiserx.radares.core.engine.AlertEvent
+import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.drive.DriveController
 import io.github.geiserx.radares.drive.Wake
@@ -20,6 +22,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
+import java.time.Instant
+import java.util.Locale
 
 class DispatcherTest {
 
@@ -101,5 +105,14 @@ class DispatcherTest {
         val (_, sinks, spoken) = events.alerts.single()
         assertEquals(listOf("notification" to true, "speech" to false), sinks.map { it.sink to it.ok })
         assertEquals(null, spoken, "the row never claims a sentence the voice did not say")
+    }
+
+    @Test
+    fun theEndOfTheDriveRemovesTheWarnings() {
+        val poster = FakePoster()
+        val content = DriveContent.watching(Instant.EPOCH, Locale.forLanguageTag("es-ES"))
+        AlertDispatcher(FakeSpeaker(), poster, RecordingEvents(), { 1 }, Locale.forLanguageTag("es-ES"))
+            .handle(AlertEvent(AlertEvent.Kind.DriveEnded, content = content), null)
+        assertEquals(1, poster.clears)
     }
 }

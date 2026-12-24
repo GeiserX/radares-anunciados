@@ -52,6 +52,15 @@ public enum Thresholds {
     /// The baseline of a derived course is the most recent fix at least courseFallbackMinM behind within this many
     /// seconds: 15 m in 5 s is courseMinSpeedMps, the same floor as the platform course; slower, the heading wanders.
     public static let courseFallbackWindowSeconds: Double = 5
+    /// With fixes further apart than one a second the baseline window grows to this many fix intervals, so the previous
+    /// fix is always inside it; the displacement must then also hold courseMinSpeedMps over the whole baseline.
+    public static let courseFallbackIntervals: Double = 2
+    /// The baseline window never grows past this: over half a minute a road bends and the heading says little.
+    public static let courseFallbackMaxWindowSeconds: Double = 30
+    /// A speed derived from two positions above this (250 km/h) is a position jump, not a car.
+    public static let derivedSpeedMaxMps: Double = 70
+    /// Two positions this far apart in time that did not move by more than the GPS error mean the phone is standing still.
+    public static let derivedStillSeconds: Double = 10
 
     // MARK: Once per pass and pacing (design 2.6)
 
@@ -79,6 +88,16 @@ public enum Thresholds {
     public static let driveFixes: Int = 3
     /// The probe iterates the location stream for up to this long: a cold fix can take 30 s and a car leaving a garage 30 s to reach 20 km/h.
     public static let probeSeconds: Double = 60
+    /// A probe the user or the car started (the app opened, CarPlay connected) waits longer: people open the app, buckle
+    /// up and set the route before they move.
+    public static let probeForegroundSeconds: Double = 300
+    /// A fix at or above this speed keeps the probe alive for another probeSeconds: above walking, below a crawl in traffic.
+    public static let probeMovingSpeedMps: Double = 2
+    /// However much it moves, a probe that never reaches a drive ends after this long.
+    public static let probeMaxSeconds: Double = 600
+    /// A "stationary" update ends a background probe only after this long, and only when nothing moved in between: the
+    /// first fixes after a wake-up often say stationary while the car is already leaving.
+    public static let probeStationaryGraceSeconds: Double = 20
     /// The motion gate looks back this far: Core Motion reports activities with a delay of up to several minutes.
     public static let motionWindowSeconds: Double = 180
     /// Fixes under pauseSlowSpeedMps for this long pause the drive.
@@ -91,6 +110,16 @@ public enum Thresholds {
     public static let pauseEndMinutes: Double = 10
     /// Radius of the parked fence: Apple's cushion is about 200 m plus 20 s of dwell, so the exit lands about 1 km into the drive at best.
     public static let fenceRadiusM: Double = 400
+    /// A first significant-change delivery older than this is the cached position of an earlier day, not movement.
+    public static let slcStaleSeconds: Double = 300
+    /// A first significant-change delivery this close to the parked fence's centre is the cached parking position.
+    public static let slcUnmovedM: Double = 150
+    /// A position older than this never re-arms the fence: the phone may be far away, and a fence armed elsewhere fires at once.
+    public static let fenceFixMaxAgeSeconds: Double = 600
+    /// No update for this long during a drive means the stream is dead; the next wake-up restarts it.
+    public static let streamStaleSeconds: Double = 30
+    /// The wait before a stream that ended is started again doubles from one second up to this.
+    public static let streamRetryMaxSeconds: Double = 60
 
     // MARK: Stretches (design 2.5)
 

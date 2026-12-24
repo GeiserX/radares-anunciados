@@ -13,7 +13,8 @@
 //
 // The slot has a way out of every state (`SpeechSlot`): an audio interruption (a call, Siri) stops the synthesizer
 // and frees it; an utterance the synthesizer never reported as ended is treated as ended after `SpeechSlot.maxUtteranceSeconds`;
-// the drive end resets it. Without those, one missed delegate callback would queue every later warning for the
+// a session that does not answer within `prepareSeconds` or a synthesizer that never starts within `startSeconds` is a
+// failed sentence, and the dispatcher then sounds the notification; the drive end resets it. Without those, one missed delegate callback would queue every later warning for the
 // life of the process while the alert row claimed it was spoken.
 
 import AVFAudio
@@ -29,6 +30,14 @@ public enum SpeechOutcome: Sendable, Hashable {
     case skipped(reason: String)
     /// `setActive` (or `setCategory`) threw: a red Estado row, never a silent miss.
     case failed(setActiveError: String)
+
+    /// The driver heard nothing and nothing is on its way: the notification must make itself heard.
+    public var isSilent: Bool {
+        switch self {
+        case .spoken, .queued: false
+        case .skipped, .failed: true
+        }
+    }
 
     public var sink: SinkOutcome {
         switch self {
@@ -76,7 +85,14 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
     private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "speech")
     private var slot = SpeechSlot()
     private var speaking: SpeechSlot.Speaking? { slot.speaking }
-    private var pending: Phrase?
+    /// The warning waiting for the slot, and who to tell when it could not be spoken either.
+    private var pending: (phrase: Phrase, onLateFailure: @MainActor () -> Void)?
+    /// The last utterance the synthesizer reported as started.
+    private var startedID: ObjectIdentifier?
+    /// `setActive` answers in well under a second when it answers; a warning waits no longer than this for it.
+    static let prepareSeconds: Double = 3
+    /// The synthesizer loads a voice on its first sentence; past this the distance in the sentence is wrong anyway.
+    static let startSeconds: Double = 4
     /// The process has been in the foreground at least once: speech from it is `launchContext: foreground`.
     private var everForeground: Bool
 
@@ -109,11 +125,15 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Starts speaking `phrase` and returns once it has started (or was queued, skipped or failed), without waiting
-    /// for the end; the `speech` row is logged when it ends.
-    public func speak(_ phrase: Phrase, as kind: Utterance = .warning) async -> SpeechOutcome {
+    /// for the end; the `speech` row is logged when it ends. `onLateFailure` is called when a queued sentence could not
+    /// start after all.
+    public func speak(
+        _ phrase: Phrase, as kind: Utterance = .warning, onLateFailure: @escaping @MainActor () -> Void = {}
+    ) async -> SpeechOutcome {
         guard !phrase.spoken.isEmpty else { return .skipped(reason: "empty") }
         if let stale = slot.releaseIfStale(now: Date(), synthesizerSpeaking: synthesizer.isSpeaking) {
             logger.warning("utterance on \(stale.route, privacy: .public) never reported its end: slot freed")
+            synthesizer.stopSpeaking(at: .immediate)
             AppLog.shared.post(.speech(route: stale.route, setActiveError: "no end callback", finished: false, launchContext: launchContext))
         }
         if let current = speaking {
@@ -122,11 +142,11 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
                 logger.info("dropped exit sentence behind another")
                 return .skipped(reason: "busy")
             case (.warning, .exit):
-                pending = phrase
+                pending = (phrase, onLateFailure)
                 if current.id != nil { synthesizer.stopSpeaking(at: .immediate) }
                 return .queued
             case (.warning, .warning):
-                pending = phrase
+                pending = (phrase, onLateFailure)
                 return .queued
             }
         }
@@ -163,7 +183,7 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
 
     private func start(_ phrase: Phrase, kind: Utterance) async -> SpeechOutcome {
         let claim = slot.claim(kind: kind, now: Date())
-        if let error = await session.prepare(activation) {
+        if let error = await prepareSession() {
             if slot.holds(claim) { slot.reset() }
             AppLog.shared.post(.speech(route: Self.route, setActiveError: error, finished: false, launchContext: launchContext))
             logger.error("setActive failed: \(error, privacy: .public)")
@@ -186,15 +206,59 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
         utterance.prefersAssistiveTechnologySettings = false
         let route = Self.route
         slot.started(id: ObjectIdentifier(utterance), kind: kind, route: route, now: Date())
+        let id = ObjectIdentifier(utterance)
+        startedID = nil
         synthesizer.speak(utterance)
+        guard await started(id) else {
+            guard slot.speaking?.id == id else {
+                logger.warning("sentence ended before it started")
+                return .skipped(reason: "interrupted")
+            }
+            logger.error("the synthesizer never started on \(route, privacy: .public)")
+            synthesizer.stopSpeaking(at: .immediate)
+            slot.reset()
+            AppLog.shared.post(.speech(route: route, setActiveError: "no start", finished: false, launchContext: launchContext))
+            if pending == nil { releaseSession() } else { startPending() }
+            return .failed(setActiveError: "no start")
+        }
         logger.info("speaking on \(route, privacy: .public)")
         return .spoken(route: route)
+    }
+
+    /// `prepare` with an end. When the answer comes after the deadline the session is given back, or music would stay
+    /// ducked for a sentence nobody says.
+    private func prepareSession() async -> String? {
+        let session = session
+        let activation = activation
+        let work = Task { await session.prepare(activation) }
+        if let answer = await withDeadline(.seconds(Self.prepareSeconds), { await work.value }) { return answer }
+        Task {
+            if await work.value == nil, self.speaking == nil { self.releaseSession() }
+        }
+        return "timeout"
+    }
+
+    private func releaseSession() {
+        let session = session
+        let activation = activation
+        Task { _ = await session.afterUtterance(activation) }
+    }
+
+    /// Waits for the synthesizer to report `id` started, up to `startSeconds`; false as well when the slot was lost.
+    private func started(_ id: ObjectIdentifier) async -> Bool {
+        let deadline = Date().addingTimeInterval(Self.startSeconds)
+        while startedID != id, slot.speaking?.id == id, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return startedID == id
     }
 
     private func startPending() {
         guard let next = pending else { return }
         pending = nil
-        Task { _ = await self.start(next, kind: .warning) }
+        Task {
+            if await self.start(next.phrase, kind: .warning).isSilent { next.onLateFailure() }
+        }
     }
 
     private func ended(_ id: ObjectIdentifier, finished: Bool) async {
@@ -223,6 +287,11 @@ public final class SpeechAnnouncer: NSObject, AVSpeechSynthesizerDelegate {
 
     // MARK: AVSpeechSynthesizerDelegate
 
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.startedID = id }
+    }
+
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor in await self.ended(id, finished: true) }
@@ -248,6 +317,8 @@ struct SpeechSlot: Sendable {
 
     /// No warning sentence takes this long; an utterance older than this with no end callback is treated as ended.
     static let maxUtteranceSeconds: TimeInterval = 15
+    /// Past this it is stuck even when the synthesizer still claims to speak.
+    static let stuckSeconds: TimeInterval = 45
 
     private(set) var speaking: Speaking?
     /// Counts claims, so a `start` that was suspended in `prepare` can tell whether its claim still stands.
@@ -284,11 +355,12 @@ struct SpeechSlot: Sendable {
         return current
     }
 
-    /// A started utterance the synthesizer no longer speaks and that passed `maxUtteranceSeconds` without an end
-    /// callback is freed. Returns it when that happened.
+    /// A started utterance that passed `maxUtteranceSeconds` without an end callback is freed once the synthesizer no
+    /// longer speaks, and after `stuckSeconds` whatever it says. Returns it when that happened.
     mutating func releaseIfStale(now: Date, synthesizerSpeaking: Bool) -> Speaking? {
-        guard let current = speaking, current.id != nil, !synthesizerSpeaking,
-              now.timeIntervalSince(current.since) > Self.maxUtteranceSeconds else { return nil }
+        guard let current = speaking, current.id != nil,
+              now.timeIntervalSince(current.since) > (synthesizerSpeaking ? Self.stuckSeconds : Self.maxUtteranceSeconds)
+        else { return nil }
         speaking = nil
         return current
     }

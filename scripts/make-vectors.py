@@ -401,11 +401,19 @@ r = Route(dest(RADARS[PA]["start"], (course + 180) % 360, 2010)).leg(course, 201
 ia, da = predict_fire(r.fixes, RADARS[PA]["start"], 90 / 3.6)
 ib, db = predict_fire(r.fixes, RADARS[PB]["start"], 90 / 3.6)
 assert 0 < ib - ia < 8, (ia, ib)
+ib_up = ia + 8
+db_up = hav((r.fixes[ib_up]["lat"], r.fixes[ib_up]["lon"]), RADARS[PB]["start"])
 vector(
     "pair-123m-pacing",
-    "Two fixed radars 123 m apart on the EI-600 at 90 km/h: the first is spoken, the second fires 5 s later inside the 8 s pacing gap and is visual only.",
+    "Two fixed radars 123 m apart on the EI-600 at 90 km/h: the first is spoken, the second fires 5 s later inside the 8 s pacing gap and is visual, then spoken once when the gap is over.",
     r,
-    [warn_event(PA, "full", da, spoken=point_sentence(pa, da)), warn_event(PB, "visual", db), passed_event(PA), passed_event(PB)],
+    [
+        warn_event(PA, "full", da, spoken=point_sentence(pa, da)),
+        warn_event(PB, "visual", db),
+        warn_event(PB, "full", db_up, spoken=point_sentence(pb, db_up)),
+        passed_event(PA),
+        passed_event(PB),
+    ],
 )
 r = Route(dest(RADARS[PA]["start"], (course + 180) % 360, 540)).leg(course, 540 + 123 + 300, 90 / 3.6)
 ia, da = predict_fire(r.fixes, RADARS[PA]["start"], 90 / 3.6)

@@ -27,6 +27,10 @@ object Thresholds {
     const val courseMinSpeedMps: Double = 3.0
     const val courseFallbackMinM: Double = 15.0
     const val courseFallbackWindowSeconds: Double = 5.0
+    const val courseFallbackIntervals: Double = 2.0
+    const val courseFallbackMaxWindowSeconds: Double = 30.0
+    const val derivedSpeedMaxMps: Double = 70.0
+    const val derivedStillSeconds: Double = 10.0
 
     // Once per pass and pacing (design 2.6)
     const val cooldownMinutes: Double = 10.0
@@ -48,6 +52,12 @@ object Thresholds {
     const val resumeSpeedMps: Double = 3.0
     const val pauseEndMinutes: Double = 10.0
     const val fenceRadiusM: Double = 400.0
+
+    // Android only: the platform's "still" and "in vehicle" come from Activity Recognition, minutes late and sticky.
+    /// At this speed or more the phone is moving, whatever the last STILL transition said.
+    const val stationaryMaxSpeedMps: Double = 1.5
+    /// A drive an IN_VEHICLE transition started ends after this long without road speed: the transition was wrong.
+    const val neverMovedSeconds: Double = 180.0
 
     // Stretches (design 2.5)
     const val stretchEntryDeg: Double = 60.0

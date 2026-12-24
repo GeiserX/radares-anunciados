@@ -14,18 +14,45 @@ import CoreMotion
 import Foundation
 import RadaresCore
 
+/// One `CMMotionActivity` reduced to what the rules read (the class itself cannot be built in a test).
+public struct MotionSample: Sendable, Hashable {
+    public var start: Date
+    public var automotive: Bool
+    public var walking: Bool
+
+    public init(start: Date, automotive: Bool = false, walking: Bool = false) {
+        self.start = start
+        self.automotive = automotive
+        self.walking = walking
+    }
+}
+
 /// What the motion store said about the window: automotive and walking are independent (a window can hold both).
 public struct MotionSummary: Sendable, Hashable {
     /// At least one sample with `automotive == true` and confidence at least medium.
     public var automotive: Bool
     /// At least one sample with `walking == true` or `running == true` and confidence at least medium.
     public var walking: Bool
+    /// When the latest sample began, if that one is walking; nil when something else came after the walk.
+    public var walkingSince: Date?
     public var samples: Int
 
-    public init(automotive: Bool, walking: Bool, samples: Int) {
+    public init(automotive: Bool, walking: Bool, walkingSince: Date? = nil, samples: Int) {
         self.automotive = automotive
         self.walking = walking
+        self.walkingSince = walkingSince
         self.samples = samples
+    }
+
+    /// `samples` are the ones of at least medium confidence, in any order.
+    public init(_ samples: [MotionSample]) {
+        let latest = samples.max { $0.start < $1.start }
+        self.init(
+            automotive: samples.contains(where: \.automotive),
+            walking: samples.contains(where: \.walking),
+            walkingSince: latest.flatMap { $0.walking && !$0.automotive ? $0.start : nil },
+            samples: samples.count
+        )
     }
 }
 
@@ -79,13 +106,9 @@ public struct MotionGate: Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                var automotive = false
-                var walking = false
-                for activity in activities where activity.confidence != .low {
-                    if activity.automotive { automotive = true }
-                    if activity.walking || activity.running { walking = true }
-                }
-                continuation.resume(returning: MotionSummary(automotive: automotive, walking: walking, samples: activities.count))
+                continuation.resume(returning: MotionSummary(activities.filter { $0.confidence != .low }.map {
+                    MotionSample(start: $0.startDate, automotive: $0.automotive, walking: $0.walking || $0.running)
+                }))
             }
         }
         // The handler captures nothing but the continuation, so the manager must be kept alive across the await:

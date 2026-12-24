@@ -14,6 +14,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import java.time.Instant
@@ -27,6 +28,7 @@ interface LocationSource {
 /** FusedLocationProviderClient, high accuracy, one fix per second (SPEC 8). */
 class FusedLocationSource(
     context: Context,
+    private val onFailure: (String) -> Unit,
     private val stationary: () -> Boolean,
 ) : LocationSource {
     private val client: FusedLocationProviderClient = LocationServices.getFusedLocationProviderClient(context)
@@ -47,6 +49,7 @@ class FusedLocationSource(
         callback = cb
         return try {
             client.requestLocationUpdates(request, cb, Looper.getMainLooper())
+                .addOnFailureListener { onFailure("${it.javaClass.simpleName}: ${it.message}") }
             null
         } catch (e: SecurityException) {
             callback = null
@@ -60,14 +63,17 @@ class FusedLocationSource(
     }
 
     companion object {
-        /** A platform location as a core fix: speed and course null when the platform marks them missing. */
+        /**
+         * A platform location as a core fix: speed and course null when the platform marks them missing. `stationary` is
+         * the last STILL transition, which can outlive the stop by minutes: a location that moves is never stationary.
+         */
         fun toFix(location: Location, stationary: Boolean): Fix = Fix(
             coordinate = Coordinate(location.latitude, location.longitude),
             timestamp = Instant.ofEpochMilli(location.time),
             speed = if (location.hasSpeed()) location.speed.toDouble() else null,
             course = if (location.hasBearing()) location.bearing.toDouble() else null,
             horizontalAccuracy = if (location.hasAccuracy()) location.accuracy.toDouble() else 0.0,
-            isStationary = stationary,
+            isStationary = stationary && !(location.hasSpeed() && location.speed >= Thresholds.stationaryMaxSpeedMps),
         )
     }
 }

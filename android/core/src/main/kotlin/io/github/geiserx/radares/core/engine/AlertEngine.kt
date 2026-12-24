@@ -23,9 +23,10 @@ import io.github.geiserx.radares.core.secondsSince
 import java.time.Instant
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.min
 
 class AlertEngine(
-    private val store: RadarStore,
+    private var store: RadarStore,
     ledger: PassLedger,
     private val now: () -> Instant = Instant::now,
     private val locale: Locale = Locale.getDefault(),
@@ -33,8 +34,10 @@ class AlertEngine(
     private val passes = PassTracker(ledger)
     private val stretches: StretchTracker
     private var previousFix: Fix? = null
-    /// The fixes of the last Thresholds.courseFallbackWindowSeconds, oldest first: the baseline of a derived course.
+    /// The fixes of the baseline window (`courseWindow`), oldest first: the baseline of a derived course.
     private var recentFixes: MutableList<Fix> = mutableListOf()
+    /// Derives the speed of a fix the platform gave none for.
+    private var speedEstimator = SpeedEstimator()
     /// Last valid speeds, oldest first, at most Thresholds.speedMedianFixes.
     private var speeds: MutableList<Double> = mutableListOf()
     /// Distances to each point candidate on earlier fixes since it entered the band (first kept, tail bounded).
@@ -86,20 +89,38 @@ class AlertEngine(
             return s
         }
 
+    /// A fresh feed mid-drive: the radars change, what already fired, the stretch the car is inside and the approach
+    /// histories stay, so nothing is said twice. A fired radar the new feed no longer has is closed silently.
+    fun replace(store: RadarStore) {
+        if (store === this.store) return
+        this.store = store
+        val t = recentFixes.lastOrNull()?.timestamp ?: now()
+        for (id in passes.firedIds) {
+            if (store.radar(id) != null || stretches.inside?.radar?.id == id) continue
+            passes.markPassed(id, t)
+            passing.remove(id)
+        }
+    }
+
     // Ingest
+
+    /// How a point fires on this fix: a new warning, or the one upgrade of a fire demoted by the pacing gap.
+    private enum class Fire { NORMAL, UPGRADE }
+
+    private data class Firing(val radar: Radar, val approach: Approach, val fire: Fire)
 
     fun ingest(fix: Fix): List<AlertEvent> {
         val t = fix.timestamp
         val events = mutableListOf<AlertEvent>()
 
-        recentFixes.removeAll { t.secondsSince(it.timestamp) > Thresholds.courseFallbackWindowSeconds }
+        val window = courseWindow(previousFix?.let { t.secondsSince(it.timestamp) })
+        recentFixes.removeAll { t.secondsSince(it.timestamp) > window }
         val course = courseInUse(fix)
         recentFixes.add(fix)
         previousFix = fix
 
-        val s0 = fix.speed
-        if (s0 != null && s0 >= 0) {
-            speeds.add(s0)
+        speedEstimator.speed(fix)?.let {
+            speeds.add(it)
             if (speeds.size > Thresholds.speedMedianFixes) speeds = speeds.takeLast(Thresholds.speedMedianFixes).toMutableList()
         }
         val median = WarnPolicy.medianSpeed(speeds)
@@ -115,8 +136,10 @@ class AlertEngine(
         }
 
         // Stretches first: an entry is one event, an exit another, never both on one fix.
-        val lines = candidates.filter { it.isLine && passes.canFire(it.id, t) }
-        when (val change = stretches.ingest(fix, course, warn, median, lines, t)) {
+        // A section shown for the opposite flow may still be entered on the way back (`fullOnly`).
+        val shownOpposite = candidates.filter { it.isLine && !passes.canFire(it.id, t) && passes.firedOpposite(it.id) }.map { it.id }.toSet()
+        val lines = candidates.filter { it.isLine && (passes.canFire(it.id, t) || it.id in shownOpposite) }
+        when (val change = stretches.ingest(fix, course, warn, median, lines, t, shownOpposite)) {
             is StretchTracker.Change.Entered -> {
                 val radar = change.radar
                 val approach = change.approach
@@ -130,7 +153,7 @@ class AlertEngine(
                     val phrase = if (remaining != null) Phrasing.makeJoined(draft, remaining, locale) else Phrasing.make(draft, locale)
                     events.add(draft.copy(phrase = phrase))
                 } else {
-                    passes.fire(radar.id, Level.VISUAL, t)
+                    passes.fire(radar.id, Level.VISUAL, t, opposite = true)
                     passing[radar.id] = PassWatch(minDistance = approach.distanceMetres, lastDistance = approach.distanceMetres, opposite = true)
                     val content = radarContent(radar, DrivePhase.ALERT, approach.distanceMetres, median, true, t)
                     events.add(AlertEvent(kind = AlertEvent.Kind.Warn(Level.VISUAL), radar = radar, distance = approach.distanceMetres, late = approach.late, crossTrackMetres = approach.crossTrackMetres, phrase = null, content = content))
@@ -146,7 +169,7 @@ class AlertEngine(
         }
 
         // Points (design 2.3): record the distance history, evaluate, arm or fire.
-        val fires = mutableListOf<Pair<Radar, Approach>>()
+        val fires = mutableListOf<Firing>()
         val seen = mutableSetOf<String>()
         for (radar in candidates) {
             if (radar.isLine) continue
@@ -158,10 +181,17 @@ class AlertEngine(
             if (h.size > 8) h.removeAt(1)
             histories[radar.id] = h
 
-            if (course == null || !passes.canFire(radar.id, t)) continue
+            if (course == null) continue
+            val canFire = passes.canFire(radar.id, t)
+            val firedOpposite = passes.firedOpposite(radar.id)
+            if (!canFire && !firedOpposite && !passes.canUpgradePaced(radar.id)) continue
             val approach = ApproachEvaluator.evaluate(radar.start, radar.bearing, radar.bidirectional, fix, course, previous, warn)
-            if (approach.level != null) {
-                fires.add(radar to approach)
+            if (!canFire) {
+                // Only a full approach counts here. Shown for the other flow before: this is the monitored one, a new
+                // warning. Demoted by the pacing gap: the same warning, spoken once the gap is over.
+                if (approach.level == Level.FULL) fires.add(Firing(radar, approach, if (firedOpposite) Fire.NORMAL else Fire.UPGRADE))
+            } else if (approach.level != null) {
+                fires.add(Firing(radar, approach, Fire.NORMAL))
             } else if (approach.ahead) {
                 passes.arm(radar.id)
             } else {
@@ -171,26 +201,44 @@ class AlertEngine(
         histories = histories.filterKeys { it in seen }.toMutableMap()
 
         // Pacing and the combined sentence (design 2.6): one voice per fix and per 8 s; the rest are shown.
-        fires.sortBy { it.second.distanceMetres }
+        // An upgrade the pacing would demote waits for a later fix.
+        fires.sortBy { it.approach.distanceMetres }
         var spoken: Pair<Radar, Approach>? = null
         var second: Double? = null
         val fired = mutableListOf<Triple<Radar, Approach, Level>>()
-        for ((radar, approach) in fires) {
+        for ((radar, approach, fire) in fires) {
             var level = approach.level ?: Level.VISUAL
+            var paced = false
+            var namedInTheSentence = false
             if (level == Level.FULL) {
                 val last = lastSpokenAt
                 if (approach.distanceMetres < Thresholds.noVoiceBelowM) {
                     level = Level.VISUAL
                 } else if (last != null && t.secondsSince(last) < Thresholds.pacingSeconds) {
                     level = Level.VISUAL
+                    paced = true
                 } else if (spoken != null) {
                     level = Level.VISUAL
-                    if (second == null) second = approach.distanceMetres
+                    if (second == null) {
+                        second = approach.distanceMetres
+                        namedInTheSentence = true
+                    } else {
+                        paced = true
+                    }
                 } else {
                     spoken = radar to approach
                 }
             }
-            passes.fire(radar.id, level, t)
+            when (fire) {
+                Fire.UPGRADE -> {
+                    if (level != Level.FULL) {
+                        if (namedInTheSentence) passes.clearPaced(radar.id)
+                        continue
+                    }
+                    passes.upgrade(radar.id)
+                }
+                Fire.NORMAL -> passes.fire(radar.id, level, t, opposite = !approach.directionMatch, paced = paced)
+            }
             passing[radar.id] = PassWatch(minDistance = approach.distanceMetres, lastDistance = approach.distanceMetres, opposite = !approach.directionMatch)
             fired.add(Triple(radar, approach, level))
         }
@@ -257,6 +305,7 @@ class AlertEngine(
         histories = mutableMapOf()
         passing = mutableMapOf()
         speeds = mutableListOf()
+        speedEstimator = SpeedEstimator()
         previousFix = null
         recentFixes = mutableListOf()
         lastSpokenAt = null
@@ -269,8 +318,8 @@ class AlertEngine(
     // Course (design 2.3)
 
     /// The platform course at road speed; the platform course when the platform marked the speed invalid but the car
-    /// moved at road speed since the previous fix; else the heading from the most recent fix of the last
-    /// courseFallbackWindowSeconds at least courseFallbackMinM behind; else nothing.
+    /// moved at road speed since the previous fix; else the heading from the most recent fix of the
+    /// baseline window at least courseFallbackMinM behind and courseMinSpeedMps away in time; else nothing.
     private fun courseInUse(fix: Fix): Double? {
         val c = fix.course
         if (c != null && (fix.speed ?: 0.0) >= Thresholds.courseMinSpeedMps) return c
@@ -279,7 +328,11 @@ class AlertEngine(
             val seconds = max(1.0, fix.timestamp.secondsSince(prev.timestamp))
             if (Geo.distance(prev.coordinate, fix.coordinate) >= Thresholds.courseMinSpeedMps * seconds) return c
         }
-        val baseline = recentFixes.lastOrNull { Geo.distance(it.coordinate, fix.coordinate) >= Thresholds.courseFallbackMinM }
+        val baseline = recentFixes.lastOrNull {
+            val seconds = fix.timestamp.secondsSince(it.timestamp)
+            val floor = if (seconds > Thresholds.courseFallbackWindowSeconds) Thresholds.courseMinSpeedMps * seconds else 0.0
+            Geo.distance(it.coordinate, fix.coordinate) >= max(Thresholds.courseFallbackMinM, floor)
+        }
         if (baseline != null) return Geo.bearing(baseline.coordinate, fix.coordinate)
         return null
     }
@@ -361,6 +414,13 @@ class AlertEngine(
     }
 
     companion object {
+        /// How far back the baseline of a derived course may be: courseFallbackWindowSeconds at one fix a second, and
+        /// courseFallbackIntervals fix intervals when they come further apart, up to courseFallbackMaxWindowSeconds.
+        internal fun courseWindow(intervalSeconds: Double?): Double {
+            val scaled = (intervalSeconds ?: 0.0) * Thresholds.courseFallbackIntervals
+            return max(Thresholds.courseFallbackWindowSeconds, min(Thresholds.courseFallbackMaxWindowSeconds, scaled))
+        }
+
         /// The kind symbol of the card (SF Symbol names, kept so both apps log the same token; the app maps it).
         fun symbol(radar: Radar): String = when (radar.kind) {
             Kind.FIXED -> "camera.fill"

@@ -6,6 +6,8 @@
 //                                   transition in the last 3 min)
 //        probing -> stopped       (60 s without a drive: the fence is re-armed where the phone is, the service stops)
 //   driving <-> paused            (the core DrivingDetector: stationary or 120 s under 1 m/s; a resume at 3 m/s)
+//   driving -> ended              (an IN_VEHICLE start that never reaches road speed in 3 min, or 10 min without a
+//                                   fix: a wrong transition or a dead GPS never holds the location on)
 //   driving/paused -> ended       (ON_FOOT, a pause over 10 min, or the detector's end): engine.endDrive, the
 //                                   ledger written, the driveEnded row, the fence re-armed 400 m around the last fix;
 //                                   after a pause over 10 min the service probes again instead of stopping, so a car
@@ -24,6 +26,8 @@ import io.github.geiserx.radares.core.engine.AlertEvent
 import io.github.geiserx.radares.core.engine.DriveSignal
 import io.github.geiserx.radares.core.engine.DriveSnapshot
 import io.github.geiserx.radares.core.engine.DrivingDetector
+import io.github.geiserx.radares.core.engine.SpeedEstimator
+import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
@@ -94,9 +98,14 @@ class DriveController(
 
     private var engine: AlertEngine? = null
     private var detector = DrivingDetector()
+    private var speeds = SpeedEstimator()
     private var wakeAt: Instant? = null
     private var wake: Wake? = null
     private var probeMaxSpeed = 0.0
+
+    /** When the drive last showed road speed (its start before that), and when a fix last arrived. */
+    private var lastFastAt: Instant? = null
+    private var lastFixAt: Instant? = null
     private var startedAt: Instant? = null
     private var recordSavedAt: Instant? = null
 
@@ -111,6 +120,9 @@ class DriveController(
     private var metres = 0.0
     private var firstWarnAfterWakeM: Double? = null
     private var hadLateAlert = false
+
+    /** When the current probe or drive began; a STILL transition from before it says nothing about it. */
+    val since: Instant? get() = wakeAt ?: startedAt
 
     val driveOn: Boolean get() = state == State.Driving || state is State.Paused
 
@@ -127,10 +139,10 @@ class DriveController(
                 }
             }
             Wake.Still -> Unit
-            Wake.InVehicle, Wake.Fence, Wake.SelfTest -> {
+            Wake.InVehicle, Wake.Fence, Wake.Foreground, Wake.SelfTest -> {
                 if (driveOn) return
                 if (state == State.Idle) beginProbe(wake, now)
-                if (wake == Wake.InVehicle || recentInVehicle()) startDrive()
+                if (wake == Wake.InVehicle || wake == Wake.Foreground || recentInVehicle()) startDrive()
             }
         }
     }
@@ -159,17 +171,31 @@ class DriveController(
         startedAt = record.startedAt
         wakeAt = record.wakeAt
         wake = null
-        detector = DrivingDetector()
+        speeds = SpeedEstimator()
+        // A drive that was on is past its three fast fixes: the pause rules apply from the first fix.
+        detector = DrivingDetector(if (record.pausedSince == null) DrivingDetector.Phase.Driving else DrivingDetector.Phase.Idle)
         state = record.pausedSince?.let { State.Paused(it) } ?: State.Driving
+        lastFastAt = now
+        lastFixAt = now
         events.note("drive resumed after a process restart")
         saveRecord(now, record.last)
         return true
     }
 
+    /** A new feed arrived: the drive in progress reads it from the next fix, and what already fired stays fired. */
+    fun replaceStore(store: RadarStore) {
+        engine?.replace(store)
+    }
+
     fun onFix(fix: Fix) {
+        if (state == State.Idle) return
+        val now = clock()
+        lastFixAt = now
+        val speed = speeds.speed(fix) ?: 0.0
+        if (speed >= Thresholds.resumeSpeedMps) lastFastAt = now
         when (val s = state) {
             State.Idle -> return
-            is State.Probing -> probeFix(fix, s)
+            is State.Probing -> probeFix(fix, s, speed)
             State.Driving, is State.Paused -> {
                 when (detector.ingest(fix)) {
                     DriveSignal.PAUSED -> {
@@ -195,11 +221,11 @@ class DriveController(
         }
     }
 
-    private fun probeFix(fix: Fix, probing: State.Probing) {
-        probeMaxSpeed = maxOf(probeMaxSpeed, fix.speed ?: 0.0)
+    private fun probeFix(fix: Fix, probing: State.Probing, speed: Double) {
+        probeMaxSpeed = maxOf(probeMaxSpeed, speed)
         lastFix = fix
         // A phone at rest is no drive: end the probe at once rather than hold the GPS for the whole minute (SPEC 8).
-        if (fix.isStationary) {
+        if (fix.isStationary && speed < Thresholds.stationaryMaxSpeedMps) {
             finishProbe("idle")
             return
         }
@@ -225,7 +251,17 @@ class DriveController(
         when (val s = state) {
             is State.Probing -> if (now.secondsSince(s.since) >= Thresholds.probeSeconds) finishProbe("timeout")
             is State.Paused -> if (now.secondsSince(s.since) >= Thresholds.pauseEndMinutes * 60) endDrive("pause_over", reprobe = true)
-            else -> Unit
+            State.Driving -> {
+                val fast = lastFastAt
+                val seen = lastFixAt
+                // Until the detector saw road speed its pause rules do not apply, so a wrong IN_VEHICLE would never end.
+                if (detector.phase == DrivingDetector.Phase.Idle && fast != null && now.secondsSince(fast) >= Thresholds.neverMovedSeconds) {
+                    endDrive("never_moved")
+                } else if (seen != null && now.secondsSince(seen) >= Thresholds.pauseEndMinutes * 60) {
+                    endDrive("no_fixes")
+                }
+            }
+            State.Idle -> Unit
         }
     }
 
@@ -244,6 +280,8 @@ class DriveController(
         // apply from then on, and the ON_FOOT transition and the pause timer cover the time before.
         resetCounters()
         startedAt = clock()
+        lastFastAt = startedAt
+        lastFixAt = startedAt
         saveRecord(clock(), lastFix?.coordinate)
         events.driveStarted(wake ?: Wake.InVehicle)
         onDriveStart()
@@ -340,7 +378,7 @@ class DriveController(
         if (reprobe || reprobeWith != null) {
             val at = reprobeWith?.timestamp ?: clock()
             beginProbe(null, at)
-            reprobeWith?.let { probeFix(it, State.Probing(at)) }
+            reprobeWith?.let { probeFix(it, State.Probing(at), speeds.speed(it) ?: 0.0) }
             return
         }
         finish()

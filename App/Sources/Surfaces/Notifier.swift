@@ -92,23 +92,24 @@ public final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         return content
     }
 
-    /// Posts `phrase` as `<radarId>#<passSeq>`. Nil on success. A sounded post removes the previous radar's
+    /// Posts `phrase` as `<radarId>#<passSeq>`. Nil on success. With `voiceFailed` it is the same warning again under
+    /// the same id, with the default sound instead of the tick, because the voice did not come; it removes nothing. A sounded post removes the previous radar's
     /// delivered notification first; a silent one removes nothing (`removedBeforePosting`).
     /// Never silent for a radar ahead: the 150 ms tick when the voice is on (speech can fail on a cold background
     /// launch or during a call, and a lit screen with no sound is a missed warning), the default sound when the
     /// driver turned the voice off. `silent` is a row that must not displace the real warning (the opposite
     /// carriageway, a held visual): shown, never sounded.
-    public func post(_ phrase: Phrase, id: String, silent: Bool = false) async -> (any Error)? {
+    public func post(_ phrase: Phrase, id: String, silent: Bool, voiceEnabled: Bool, voiceFailed: Bool) async -> (any Error)? {
         let center = UNUserNotificationCenter.current()
         let error: (any Error)?
         let status = await center.notificationSettings().authorizationStatus
         if status == .denied || status == .notDetermined {
             error = NotifierError.notAuthorized(status.rawValue)
         } else {
-            let content = Self.radarContent(phrase, voiceEnabled: AlertDispatcher.shared.voiceEnabled, silent: silent)
+            let content = Self.radarContent(phrase, voiceEnabled: voiceEnabled && !voiceFailed, silent: silent)
             let delivered = await center.deliveredNotifications()
                 .map { (id: $0.request.identifier, thread: $0.request.content.threadIdentifier) }
-            let stale = Self.removedBeforePosting(id, silent: silent, delivered: delivered)
+            let stale = Self.removedBeforePosting(id, silent: silent || voiceFailed, delivered: delivered)
             if !stale.isEmpty {
                 center.removeDeliveredNotifications(withIdentifiers: stale)
             }

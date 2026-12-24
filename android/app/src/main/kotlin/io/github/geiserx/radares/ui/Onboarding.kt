@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.geiserx.radares.R
+import io.github.geiserx.radares.drive.LocationAccess
 
 enum class OnboardingStep { WELCOME, LOCATION, BACKGROUND, NOTIFICATIONS, ACTIVITY }
 
@@ -38,12 +39,21 @@ enum class OnboardingStep { WELCOME, LOCATION, BACKGROUND, NOTIFICATIONS, ACTIVI
 fun onboardingSteps(sdk: Int = Build.VERSION.SDK_INT): List<OnboardingStep> =
     OnboardingStep.entries.filter { it != OnboardingStep.NOTIFICATIONS || sdk >= Build.VERSION_CODES.TIRAMISU }
 
+/**
+ * The step after `index`, or null at the end. Android grants the background location only on top of the foreground one,
+ * so a driver who refused that is not sent to Settings for an option that is not there.
+ */
+fun nextStepIndex(steps: List<OnboardingStep>, index: Int, foregroundLocation: Boolean): Int? =
+    (index + 1..steps.lastIndex).firstOrNull { steps[it] != OnboardingStep.BACKGROUND || foregroundLocation }
+
 @Composable
 fun Onboarding(onDone: () -> Unit) {
+    val context = LocalContext.current
     val steps = onboardingSteps()
     var index by rememberSaveable { mutableIntStateOf(0) }
     val next: () -> Unit = {
-        if (index + 1 < steps.size) index += 1 else onDone()
+        val following = nextStepIndex(steps, index, LocationAccess.permitted(context))
+        if (following != null) index = following else onDone()
     }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { next() }
     val step = steps[index]

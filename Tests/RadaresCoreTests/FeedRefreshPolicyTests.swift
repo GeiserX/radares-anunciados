@@ -33,9 +33,20 @@ final class FeedRefreshPolicyTests: XCTestCase {
         XCTAssertTrue(policy.shouldRefresh(meta: meta(ageHours: 25), now: t0, trigger: .driveStart))
     }
 
-    func testCheckedAtDoesNotCountAsFetched() {
+    /// A 304 says the stored body is still the published one: it counts from then, like a download.
+    func testANotModifiedAnswerCountsAsCurrent() {
         var m = meta(ageHours: 30)
-        m.checkedAt = t0
-        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart), "a 304 moves checkedAt, the body is still 30 h old")
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart))
+        m.checkedAt = t0.addingTimeInterval(-3600)
+        XCTAssertEqual(m.currentAsOf, t0.addingTimeInterval(-3600))
+        XCTAssertFalse(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart), "confirmed an hour ago")
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0.addingTimeInterval(5 * 3600), trigger: .foreground), "six hours after the check")
+    }
+
+    /// An answer about a body that is not on the phone confirms nothing.
+    func testACheckWithoutAStoredFeedIsNotCurrent() {
+        let m = FeedMeta(checkedAt: t0)
+        XCTAssertNil(m.currentAsOf)
+        XCTAssertTrue(policy.shouldRefresh(meta: m, now: t0, trigger: .driveStart))
     }
 }

@@ -3,10 +3,10 @@
 // Every AlertEvent goes through here to the voice and the notification, the rules of the iOS dispatcher
 // (App/Sources/Surfaces/AlertDispatcher.swift):
 //   Warn(FULL), StretchEntered   voice + the high-priority notification; one `alert` log row with the sink outcomes
-//   Warn(VISUAL)                 the notification without the voice (opposite flow, pacing gap); an `alert` row
+//   Warn(VISUAL)                 the notification without the voice or a sound (opposite flow, pacing gap); an `alert` row
 //   Passed                       that radar's notification is removed
 //   StretchExited                "Fin de tramo" spoken, only when the core phrased it (the far-gate exit)
-//   DriveEnded                   nothing here
+//   DriveEnded                   every radar notification is removed
 // A radar of the opposite flow posts silently with ", sentido contrario" in the title. Nothing has to be opened or
 // left on screen.
 
@@ -39,7 +39,7 @@ class AlertDispatcher(
                 val error = speaker.speak(phrase.spoken)
                 events.speech(phrase.spoken, error)
             }
-            AlertEvent.Kind.DriveEnded -> Unit
+            AlertEvent.Kind.DriveEnded -> poster.removeAllRadars()
         }
     }
 
@@ -49,7 +49,7 @@ class AlertDispatcher(
         // The banner first: a slow voice engine never holds it back.
         notificationPhrase(event, level, locale)?.let { text ->
             val tag = "${event.radar?.id ?: "radar"}#${nextPassSeq()}"
-            val error = poster.post(NotificationText(text.title, text.body), tag, silent = event.content.opposite)
+            val error = poster.post(NotificationText(text.title, text.body), tag, silent = level == Level.VISUAL)
             events.notificationPosted(tag, error)
             sinks += AppEvents.Sink("notification", error == null, error)
         }

@@ -9,22 +9,31 @@ package io.github.geiserx.radares.drive
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import com.google.android.gms.location.ActivityTransition
+import com.google.android.gms.location.ActivityTransitionEvent
 import com.google.android.gms.location.ActivityTransitionResult
 import com.google.android.gms.location.DetectedActivity
 
 class TransitionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val result = ActivityTransitionResult.extractResult(intent) ?: return
-        val newest = result.transitionEvents.maxByOrNull { it.elapsedRealTimeNanos } ?: return
-        val wallMillis = System.currentTimeMillis() -
-            (android.os.SystemClock.elapsedRealtimeNanos() - newest.elapsedRealTimeNanos) / 1_000_000
-        WakeUps.noteTransition(context, newest.activityType, newest.transitionType, wallMillis)
-        if (newest.transitionType != ActivityTransition.ACTIVITY_TRANSITION_ENTER) return
-        when (newest.activityType) {
-            DetectedActivity.IN_VEHICLE -> DriveService.start(context, Wake.InVehicle)
-            DetectedActivity.ON_FOOT -> DriveService.notify(context, Wake.OnFoot)
-            DetectedActivity.STILL -> DriveService.notify(context, Wake.Still)
+        handle(context, result.transitionEvents)
+    }
+
+    companion object {
+        /** Every event of the batch, oldest first: Play Services holds events back and delivers several at once. */
+        fun handle(context: Context, events: List<ActivityTransitionEvent>) {
+            val bootMillis = System.currentTimeMillis() - SystemClock.elapsedRealtimeNanos() / 1_000_000
+            for (event in events.sortedBy { it.elapsedRealTimeNanos }) {
+                WakeUps.noteTransition(context, event.activityType, event.transitionType, bootMillis + event.elapsedRealTimeNanos / 1_000_000)
+                if (event.transitionType != ActivityTransition.ACTIVITY_TRANSITION_ENTER) continue
+                when (event.activityType) {
+                    DetectedActivity.IN_VEHICLE -> DriveService.start(context, Wake.InVehicle)
+                    DetectedActivity.ON_FOOT -> DriveService.notify(context, Wake.OnFoot)
+                    DetectedActivity.STILL -> DriveService.notify(context, Wake.Still)
+                }
+            }
         }
     }
 }

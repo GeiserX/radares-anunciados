@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Mapa: OpenStreetMap raster tiles through osmdroid, the published radars within 5 km of the map centre as markers
-// coloured by kind like the iOS map (tap one for its source), and the card from the drive snapshot ("Sin radares
-// cerca" when idle). The card is for a glance while the app happens to be open; the warnings never depend on it.
+// Mapa: OpenStreetMap raster tiles through osmdroid, the published radars in the visible part of the map coloured by
+// kind like the iOS map (tap one for its source), the driver's position, and a card: what the drive warns about, else
+// the nearest radar, else why there is none. The map follows the position until the driver moves it; "Centrar" follows
+// again. The card is for a glance while the app happens to be open; the warnings never depend on it.
 //
 // OSM tile policy (https://operations.osmfoundation.org/policies/tiles/): a user agent that names the app and its
 // repository, the visible attribution, osmdroid's own cache of tiles already viewed, and nothing else: no
@@ -10,11 +11,18 @@
 
 package io.github.geiserx.radares.ui
 
-import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Point
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.provider.Settings
+import android.view.MotionEvent
+import android.view.ViewGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,14 +32,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -41,15 +56,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.geiserx.radares.AppGraph
 import io.github.geiserx.radares.BuildConfig
 import io.github.geiserx.radares.R
 import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.DriveContent
-import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.model.Coordinate
+import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
+import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.phrasing.Phrasing
+import io.github.geiserx.radares.drive.LocationAccess
+import io.github.geiserx.radares.drive.WakeUps
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.withContext
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapListener
 import org.osmdroid.events.ScrollEvent
@@ -57,9 +85,14 @@ import org.osmdroid.events.ZoomEvent
 import org.osmdroid.tileprovider.tilesource.TileSourcePolicy
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
+import org.osmdroid.views.Projection
 import org.osmdroid.views.overlay.CopyrightOverlay
+import org.osmdroid.views.overlay.FolderOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Overlay
+import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.io.File
 import java.time.Instant
@@ -78,83 +111,289 @@ fun osmTiles(attribution: String) = XYTileSource(
     ),
 )
 
-/** Spain's centre, where the map opens before any position is known. */
-private val SPAIN = Coordinate(40.4168, -3.7038)
+/** The whole of Spain, where the map opens on a phone that has never had a position. */
+private val SPAIN = Coordinate(40.2, -3.7)
+private const val SPAIN_ZOOM = 6.0
 
-@Composable
-fun MapScreen(graph: AppGraph) {
-    val context = LocalContext.current
-    val snapshot by graph.snapshot.collectAsState()
-    val store by graph.feed.store.collectAsState()
-    val locale = LocalConfiguration.current.locales[0]
-    val attribution = stringResource(R.string.map_attribution)
-    val sourceLabel = stringResource(R.string.marker_source, "%s")
-    val map = remember { createMap(context, attribution) }
+/** Close enough to tell one road from the next. */
+private const val STREET_ZOOM = 14.0
 
-    DisposableEffect(map) {
-        map.onResume()
-        onDispose { map.onPause() }
-    }
+/** Where the map looks; it survives a rotation. */
+class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, following: Boolean = true) {
+    /** The map keeps the position in the middle until the driver moves it. */
+    var following by mutableStateOf(following)
 
-    LaunchedEffect(snapshot?.lastFix?.coordinate, store) {
-        val at = snapshot?.lastFix?.coordinate
-        if (at != null) map.controller.animateTo(GeoPoint(at.latitude, at.longitude))
-        showRadars(map, store, locale, sourceLabel)
-    }
-
-    Box(Modifier.fillMaxSize()) {
-        AndroidView(factory = {
-            map.addMapListener(object : MapListener {
-                override fun onScroll(event: ScrollEvent?): Boolean = false.also { showRadars(map, graph.feed.store.value, locale, sourceLabel) }
-                override fun onZoom(event: ZoomEvent?): Boolean = false
-            })
-            map
-        }, modifier = Modifier.fillMaxSize())
-        RadarCard(
-            content = snapshot?.content ?: DriveContent.watching(Instant.now(), locale),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+    companion object {
+        val saver: Saver<MapCamera, Any> = listSaver(
+            save = { listOf(it.at?.latitude ?: Double.NaN, it.at?.longitude ?: Double.NaN, it.zoom, if (it.following) 1.0 else 0.0) },
+            restore = { (lat, lon, zoom, following) ->
+                MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), zoom, following == 1.0)
+            },
         )
     }
 }
 
-@SuppressLint("ClickableViewAccessibility")
-private fun createMap(context: Context, attribution: String): MapView {
-    Configuration.getInstance().apply {
-        userAgentValue = tileUserAgent()
-        // App-private cache dirs: no storage permission, and Android may clear them.
-        osmdroidBasePath = File(context.cacheDir, "osmdroid")
-        osmdroidTileCache = File(context.cacheDir, "osmdroid/tiles")
+/** The one map view and what is drawn on it. It outlives the Mapa tab, so a look at Estado does not reset it. */
+class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) {
+    val map: MapView
+    val viewport = MutableStateFlow<MapBox?>(null)
+
+    private val lines = FolderOverlay()
+    private val markers = FolderOverlay()
+    private val puck = PuckOverlay(context.resources.displayMetrics.density) { release() }
+    private val shown = HashMap<String, Drawn>()
+    private val icons = HashMap<Kind, Drawable>()
+
+    /** Before the first position the map shows an old place or all of Spain; the first one jumps, the rest glide. */
+    private var centred = false
+
+    private class Drawn(val radar: Radar, val marker: Marker, val line: Polyline?)
+
+    init {
+        Configuration.getInstance().apply {
+            userAgentValue = tileUserAgent()
+            // App-private cache dirs: no storage permission, and Android may clear them.
+            osmdroidBasePath = File(context.cacheDir, "osmdroid")
+            osmdroidTileCache = File(context.cacheDir, "osmdroid/tiles")
+        }
+        if (camera.at == null && opensAt != null) {
+            camera.at = opensAt
+            camera.zoom = STREET_ZOOM
+        }
+        map = MapView(context).apply {
+            // The view leaves the window with the tab and comes back with it; `close` is the real end.
+            setDestroyMode(false)
+            setTileSource(osmTiles(context.getString(R.string.map_attribution)))
+            setMultiTouchControls(true)
+            // The card covers the bottom, where the +/- buttons would sit; two fingers zoom.
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+            // Dark map: the tiles' colours inverted, like the rest of the app.
+            overlayManager.tilesOverlay.setColorFilter(TilesOverlay.INVERT_COLORS)
+            overlays.add(lines)
+            overlays.add(markers)
+            overlays.add(puck)
+            // At the top: the card must not cover the attribution.
+            overlays.add(CopyrightOverlay(context).apply {
+                setTextColor(android.graphics.Color.WHITE)
+                setAlignBottom(false)
+            })
+            controller.setZoom(camera.zoom)
+            controller.setCenter((camera.at ?: SPAIN).point())
+            addMapListener(object : MapListener {
+                override fun onScroll(event: ScrollEvent?): Boolean = false.also { moved() }
+                override fun onZoom(event: ZoomEvent?): Boolean = false.also { moved() }
+            })
+            addOnFirstLayoutListener { _, _, _, _, _ -> moved() }
+        }
     }
-    return MapView(context).apply {
-        setTileSource(osmTiles(attribution))
-        setMultiTouchControls(true)
-        // Dark map: the tiles' colours inverted, like the rest of the app.
-        overlayManager.tilesOverlay.setColorFilter(TilesOverlay.INVERT_COLORS)
-        overlays.add(CopyrightOverlay(context).apply { setTextColor(android.graphics.Color.WHITE) })
-        controller.setZoom(14.0)
-        controller.setCenter(GeoPoint(SPAIN.latitude, SPAIN.longitude))
+
+    private fun moved() {
+        if (map.width == 0 || map.height == 0) return
+        camera.at = map.mapCenter.let { Coordinate(it.latitude, it.longitude) }
+        camera.zoom = map.zoomLevelDouble
+        viewport.value = map.boundingBox.let { MapBox(south = it.latSouth, north = it.latNorth, west = it.lonWest, east = it.lonEast) }
+    }
+
+    fun showPosition(fix: Fix) {
+        puck.fix = fix
+        if (camera.following) centreOn(fix.coordinate) else map.postInvalidate()
+    }
+
+    /** The finger wins: a glide still running would pull the map back under it. */
+    private fun release() {
+        camera.following = false
+        map.controller.stopAnimation(false)
+    }
+
+    fun recentre() {
+        camera.following = true
+        puck.fix?.let { centreOn(it.coordinate) }
+    }
+
+    private fun centreOn(at: Coordinate) {
+        val zoom = if (camera.zoom < STREET_ZOOM - 4) STREET_ZOOM else camera.zoom
+        if (centred && zoom == camera.zoom) {
+            map.controller.animateTo(at.point())
+        } else {
+            map.controller.setZoom(zoom)
+            map.controller.setCenter(at.point())
+        }
+        centred = true
+        map.invalidate()
+    }
+
+    /** Only what changed is added or removed, so an open bubble stays open while the map moves. */
+    fun showRadars(radars: List<Radar>, locale: Locale) {
+        val wanted = radars.associateBy { it.id }
+        shown.entries.removeAll { (id, drawn) ->
+            // Equal data after a feed refresh keeps its marker; changed data draws a new one.
+            (wanted[id] != drawn.radar).also { gone ->
+                if (gone) {
+                    if (drawn.marker.isInfoWindowShown) drawn.marker.closeInfoWindow()
+                    markers.remove(drawn.marker)
+                    drawn.line?.let(lines::remove)
+                }
+            }
+        }
+        for ((id, radar) in wanted) shown.getOrPut(id) { draw(radar, locale) }
+        map.invalidate()
+    }
+
+    private fun draw(radar: Radar, locale: Locale): Drawn {
+        val marker = Marker(map).apply {
+            position = radar.start.point()
+            title = Phrasing.kindTitle(radar, locale)
+            snippet = Phrasing.body(radar, locale)
+            subDescription = map.context.getString(R.string.marker_source, radar.attribution.ifEmpty { radar.source })
+            icon = icons.getOrPut(radar.kind) { markerIcon(map.context, radar.kind) }
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            setOnMarkerClickListener { tapped, _ ->
+                // Reading a bubble: the map stays where it is.
+                release()
+                if (tapped.isInfoWindowShown) tapped.closeInfoWindow() else tapped.showInfoWindow()
+                true
+            }
+        }
+        val line = radar.end?.let { end ->
+            Polyline().apply {
+                setPoints(listOf(radar.start.point(), end.point()))
+                outlinePaint.color = markerStyle(radar.kind).first
+                outlinePaint.strokeWidth = 4 * map.resources.displayMetrics.density
+                outlinePaint.strokeCap = Paint.Cap.ROUND
+            }
+        }
+        markers.add(marker)
+        line?.let(lines::add)
+        return Drawn(radar, marker, line)
+    }
+
+    fun close() = map.onDetach()
+}
+
+private fun Coordinate.point() = GeoPoint(latitude, longitude)
+
+/** The driver: the accuracy circle, a blue dot with a white border, and a tip towards the heading while moving. */
+private class PuckOverlay(private val density: Float, private val onDrag: () -> Unit) : Overlay() {
+    var fix: Fix? = null
+
+    private val halo = paint(0x330A84FF)
+    private val blue = paint(0xFF0A84FF.toInt())
+    private val white = paint(android.graphics.Color.WHITE)
+    private val tip = Path().apply {
+        moveTo(0f, -19 * density)
+        lineTo(7 * density, -8 * density)
+        lineTo(-7 * density, -8 * density)
+        close()
+    }
+    private val at = Point()
+
+    private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).also { it.color = color }
+
+    override fun draw(canvas: Canvas, projection: Projection) {
+        val fix = fix ?: return
+        projection.toPixels(fix.coordinate.point(), at)
+        val x = at.x.toFloat()
+        val y = at.y.toFloat()
+        canvas.drawCircle(x, y, projection.metersToPixels(fix.horizontalAccuracy.toFloat(), fix.coordinate.latitude, projection.zoomLevel), halo)
+        val course = fix.course
+        if (course != null && (fix.speed ?: 0.0) >= Thresholds.courseMinSpeedMps) {
+            canvas.save()
+            canvas.translate(x, y)
+            canvas.rotate(course.toFloat())
+            canvas.drawPath(tip, blue)
+            canvas.restore()
+        }
+        canvas.drawCircle(x, y, 10 * density, white)
+        canvas.drawCircle(x, y, 7 * density, blue)
+    }
+
+    /** Only a finger gets here, never the map's own movement. */
+    override fun onScroll(e1: MotionEvent?, e2: MotionEvent?, dx: Float, dy: Float, map: MapView?): Boolean {
+        onDrag()
+        return false
     }
 }
 
-/** Markers for every radar within Thresholds.mapRadiusM of the map centre, with the source in the bubble. */
-private fun showRadars(map: MapView, store: RadarStore?, locale: Locale, sourceLabel: String) {
-    val center = map.mapCenter.let { Coordinate(it.latitude, it.longitude) }
-    map.overlays.removeAll { it is Marker }
-    val icons = mutableMapOf<Kind, Drawable>()
-    store?.all?.asSequence()
-        ?.filter { RadarStore.distance(center, it) <= Thresholds.mapRadiusM }
-        ?.take(300)
-        ?.forEach { radar ->
-            map.overlays.add(Marker(map).apply {
-                position = GeoPoint(radar.start.latitude, radar.start.longitude)
-                title = Phrasing.kindTitle(radar, locale)
-                snippet = Phrasing.body(radar, locale)
-                subDescription = sourceLabel.replace("%s", radar.attribution.ifEmpty { radar.source })
-                icon = icons.getOrPut(radar.kind) { markerIcon(map.context, radar.kind) }
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-            })
+/** The map for as long as the tabs are on screen, whichever of them shows. */
+@Composable
+fun rememberMapSession(graph: AppGraph): MapSession {
+    val context = LocalContext.current
+    val camera = rememberSaveable(saver = MapCamera.saver) { MapCamera() }
+    val session = remember {
+        MapSession(context, camera, opensAt = graph.location.lastKnown ?: WakeUps.parkedPosition(context))
+    }
+    DisposableEffect(session) { onDispose { session.close() } }
+    return session
+}
+
+@Composable
+fun MapScreen(graph: AppGraph, session: MapSession) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val locale = LocalConfiguration.current.locales[0]
+    val snapshot by graph.snapshot.collectAsState()
+    val store by graph.feed.store.collectAsState()
+    val driveOn by graph.driveOn.collectAsState()
+    val foreground by graph.location.fix.collectAsState()
+    var access by remember { mutableStateOf(LocationAccess.of(context)) }
+    val me = listOfNotNull(snapshot?.lastFix, foreground).maxByOrNull { it.timestamp }
+
+    LifecycleResumeEffect(session) {
+        session.map.onResume()
+        onPauseOrDispose { session.map.onPause() }
+    }
+
+    // The drive service has its own fixes; the map asks for some only while it is in front and no drive runs. The
+    // access is read again every two seconds: the quick settings switch location off without pausing the app.
+    LaunchedEffect(lifecycle, driveOn) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var started = false
+            try {
+                while (true) {
+                    access = LocationAccess.of(context)
+                    val wanted = access == LocationAccess.READY && !driveOn
+                    if (wanted != started) if (wanted) graph.location.start() else graph.location.stop()
+                    started = wanted
+                    delay(2000)
+                }
+            } finally {
+                graph.location.stop()
+            }
         }
-    map.invalidate()
+    }
+
+    LaunchedEffect(session, me) { me?.let(session::showPosition) }
+
+    // At most four times a second, however fast the finger moves; the last position always counts (conflate).
+    LaunchedEffect(session, locale) {
+        combine(session.viewport, graph.feed.store) { box, radars -> box to radars }.conflate().collect { (box, radars) ->
+            if (box == null || radars == null) return@collect
+            val visible = withContext(Dispatchers.Default) { visibleRadars(radars, box, Instant.now()) }
+            session.showRadars(visible, locale)
+            delay(250)
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { session.map.also { (it.parent as? ViewGroup)?.removeView(it) } },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Column(
+            Modifier.align(Alignment.BottomCenter).padding(12.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (!session.camera.following && me != null) {
+                ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
+            }
+            MapCardView(
+                remember(access, snapshot, me, store, locale) { mapCard(access, snapshot, me?.coordinate, store, Instant.now(), locale) },
+                onAppSettings = { openAppSettings(context) },
+                onLocationSettings = { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
+            )
+        }
+    }
 }
 
 /** The marker's colour and glyph per kind, the same as the iOS map: red camera, orange road, blue car, purple
@@ -188,27 +427,65 @@ private fun markerIcon(context: Context, kind: Kind): Drawable {
     }
 }
 
+/** The card in each of its states; the two that a setting fixes carry the way to it. */
 @Composable
-fun RadarCard(content: DriveContent, modifier: Modifier = Modifier) {
-    val locale = LocalConfiguration.current.locales[0]
+fun MapCardView(card: MapCard, onAppSettings: () -> Unit, onLocationSettings: () -> Unit) {
+    val radiusKm = (Thresholds.mapRadiusM / 1000).toInt()
+    val openSettings = stringResource(R.string.onb_open_settings)
+    when (card) {
+        is MapCard.Drive -> RadarCard(card.content)
+        is MapCard.Nearest -> RadarCard(card.content, label = stringResource(if (card.driving) R.string.map_driving_nearest else R.string.map_nearest))
+        is MapCard.NoneNearby -> MessageCard(
+            stringResource(R.string.map_none_nearby, radiusKm),
+            if (card.driving) stringResource(R.string.map_driving) else null,
+        )
+        MapCard.NoPermission -> MessageCard(stringResource(R.string.map_no_permission), stringResource(R.string.map_no_permission_body), openSettings, onAppSettings)
+        MapCard.LocationOff -> MessageCard(stringResource(R.string.map_location_off), stringResource(R.string.map_location_off_body), openSettings, onLocationSettings)
+        MapCard.Locating -> MessageCard(stringResource(R.string.map_locating))
+        MapCard.LoadingRadars -> MessageCard(stringResource(R.string.map_loading))
+    }
+}
+
+@Composable
+private fun MessageCard(title: String, body: String? = null, action: String? = null, onAction: () -> Unit = {}) = CardFrame {
+    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    if (body != null) Text(body, style = MaterialTheme.typography.bodyMedium)
+    if (action != null) TextButton(onClick = onAction) { Text(action) }
+}
+
+@Composable
+private fun CardFrame(content: @Composable () -> Unit) {
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(content.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                content.distanceMetres?.let { Text(stringResource(R.string.card_distance, it), style = MaterialTheme.typography.titleLarge) }
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+    }
+}
+
+/** Metres up close, kilometres with one decimal from 1 km. */
+@Composable
+private fun distanceText(metres: Int, locale: Locale): String =
+    if (metres < 1000) stringResource(R.string.card_distance, metres)
+    else stringResource(R.string.card_distance_km, Phrasing.formatKm(metres / 1000.0, locale))
+
+@Composable
+fun RadarCard(content: DriveContent, label: String? = null) {
+    val locale = LocalConfiguration.current.locales[0]
+    CardFrame {
+        if (label != null) Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(content.title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            content.distanceMetres?.let { Text(distanceText(it, locale), style = MaterialTheme.typography.titleLarge) }
+        }
+        if (content.subtitle.isNotEmpty()) Text(content.subtitle, style = MaterialTheme.typography.bodyLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            content.limit?.let { Text(stringResource(R.string.card_limit, it), color = Amber) }
+            if (content.opposite) Text(stringResource(R.string.card_opposite), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            content.stretchRemainingMetres?.let {
+                Text(stringResource(R.string.card_remaining, Phrasing.lengthText(it.toDouble(), locale)))
             }
-            if (content.subtitle.isNotEmpty()) Text(content.subtitle, style = MaterialTheme.typography.bodyLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                content.limit?.let { Text(stringResource(R.string.card_limit, it), color = Amber) }
-                if (content.opposite) Text(stringResource(R.string.card_opposite), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                content.stretchRemainingMetres?.let {
-                    Text(stringResource(R.string.card_remaining, Phrasing.lengthText(it.toDouble(), locale)))
-                }
-                content.avgKmh?.let { Text(stringResource(R.string.card_average, it)) }
-            }
+            content.avgKmh?.let { Text(stringResource(R.string.card_average, it)) }
         }
     }
 }

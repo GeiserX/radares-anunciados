@@ -33,6 +33,9 @@ class FakePoster : WarningPoster {
     override fun removeRadar(radarId: String) {
         removed += radarId
     }
+
+    var clears = 0
+    override fun removeAllRadars() { clears++ }
 }
 
 /** Records every row by name. */

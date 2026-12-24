@@ -19,8 +19,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         // The one rule for "is this a background wake", applied here and in the coordinator: `applicationState`
         // reads `.background` inside didFinishLaunching on every launch, a user's included, so it decides nothing.
-        // A launch is a background wake when iOS passed the location launch key (a hint; the event itself arrives
-        // through the monitor or the significant-change delegate), and the first thing that arrives afterwards
+        // A launch is a background wake for sure when iOS passed the location launch key. Without it nothing is ruled
+        // out: the event arrives through the monitor or the significant-change delegate and is judged there, and the first thing that arrives afterwards
         // names the launch: a scene connecting (`noteSceneConnected`) marks a user launch.
         let launchedInBackground = Self.launchedForLocation(launchOptions)
         let launchState: LaunchState = launchedInBackground ? .background : .inactive

@@ -72,4 +72,13 @@ class OnboardingTest {
         assertEquals(false, OnboardingStep.NOTIFICATIONS in onboardingSteps(sdk = 32))
         assertEquals(true, OnboardingStep.NOTIFICATIONS in onboardingSteps(sdk = 33))
     }
+
+    @Test
+    fun theBackgroundStepIsSkippedWithoutTheForegroundLocation() {
+        val steps = onboardingSteps(sdk = 34)
+        val location = steps.indexOf(OnboardingStep.LOCATION)
+        assertEquals(OnboardingStep.BACKGROUND, steps[nextStepIndex(steps, location, foregroundLocation = true)!!])
+        assertEquals(OnboardingStep.NOTIFICATIONS, steps[nextStepIndex(steps, location, foregroundLocation = false)!!])
+        assertEquals(null, nextStepIndex(steps, steps.lastIndex, foregroundLocation = true))
+    }
 }

@@ -85,6 +85,8 @@ extension HealthItem.Action {
         case .openSettings: "Abrir Ajustes"
         case .refreshFeed: "Actualizar ahora"
         case .openOnboarding: "Repasar la introducción"
+        case .enableWarnings: "Activar avisos"
+        case .resumeWarnings: "Reanudar avisos"
         }
     }
 }

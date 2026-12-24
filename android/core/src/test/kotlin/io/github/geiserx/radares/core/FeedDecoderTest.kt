@@ -294,7 +294,23 @@ class FeedDecoderTest {
         assertNull(radars.getValue("b").travelBearing)
         assertNull(radars.getValue("b").geometryIsChord)
         assertNull(radars.getValue("c").travelBearing, "a bearing without travel semantics is not a travel bearing")
-        assertNull(radars.getValue("a").bearing, "the engine's bearing still comes from `direction` only, as in Swift")
+        assertNull(radars.getValue("c").bearing)
+    }
+
+    /// SPEC 2: the travel bearing replaces whatever `direction` says; a place name is still spoken.
+    @Test
+    fun theTravelBearingReplacesTheDirection() {
+        fun decode(props: String) = FeedDecoder.decode(
+            """{"type":"FeatureCollection","features":[{"type":"Feature","id":"a","geometry":{"type":"Point","coordinates":[-1.9,41.3]},"properties":{"kind":"fixed",$props}}]}""".toByteArray(),
+        ).single()
+        assertEquals(95.0, decode(""""direction":"-40","bearing":95,"direction_semantics":"travel"""").bearing)
+        val both = decode(""""direction":"both","bearing":-10,"direction_semantics":"travel"""")
+        assertEquals(350.0, both.bearing)
+        assertFalse(both.bidirectional, "a travel bearing names one flow")
+        val named = decode(""""direction":"ZARAGOZA","bearing":60,"direction_semantics":"travel"""")
+        assertEquals(60.0, named.bearing)
+        assertEquals("ZARAGOZA", named.directionText)
+        assertEquals(320.0, decode(""""direction":"-40","bearing":10,"direction_semantics":"heading"""").bearing, "other semantics: ignored")
     }
 
     // Validator, in the order of FeedValidator.swift.

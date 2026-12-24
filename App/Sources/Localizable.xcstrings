@@ -800,6 +800,106 @@
           }
         }
       }
+    },
+    "Activar avisos" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn warnings on"
+          }
+        }
+      }
+    },
+    "Reanudar avisos" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume warnings"
+          }
+        }
+      }
+    },
+    "Centrar en mi posición" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Centre on my position"
+          }
+        }
+      }
+    },
+    "Comprobando el estado…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking the status…"
+          }
+        }
+      }
+    },
+    "Sin avisos ahora" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No warnings now"
+          }
+        }
+      }
+    },
+    "Sin viaje: vista previa" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not driving: preview"
+          }
+        }
+      }
+    },
+    "Comprobando si conduces" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking whether you are driving"
+          }
+        }
+      }
+    },
+    "En viaje: avisos activos" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driving: warnings active"
+          }
+        }
+      }
+    },
+    "Viaje en pausa" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drive paused"
+          }
+        }
+      }
+    },
+    "Sin radares por delante" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No radars ahead"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

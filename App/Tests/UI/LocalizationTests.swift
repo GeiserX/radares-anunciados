@@ -17,6 +17,16 @@ final class LocalizationTests: XCTestCase {
             "Radar móvil habitual",
             "Radar fijo",
             "Ajustes",
+            "Activar avisos",
+            "Reanudar avisos",
+            "Centrar en mi posición",
+            "Comprobando el estado…",
+            "Sin radares por delante",
+            "Sin avisos ahora",
+            "Sin viaje: vista previa",
+            "Comprobando si conduces",
+            "En viaje: avisos activos",
+            "Viaje en pausa",
         ]
         for key in keys {
             let value = en.localizedString(forKey: key, value: "MISSING", table: nil)

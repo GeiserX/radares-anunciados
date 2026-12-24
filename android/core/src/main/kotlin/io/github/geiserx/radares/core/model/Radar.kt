@@ -53,7 +53,8 @@ data class Radar(
     val kmTo: Double? = null,
     /// Speed limit in km/h; null when the feed has none.
     val maxspeed: Int? = null,
-    /// Degrees 0..<360, heading of the monitored traffic per OSM; null when unknown. Demotes, never hides.
+    /// Degrees 0..<360, heading of the monitored traffic: the feed's travel bearing, else the OSM `direction`; null when
+    /// unknown. Demotes, never hides.
     val bearing: Double? = null,
     /// `direction == "both"`.
     val bidirectional: Boolean = false,
@@ -67,8 +68,8 @@ data class Radar(
     val attribution: String,
     val url: String? = null,
     val province: String? = null,
-    /// SPEC 1 optional future field: `bearing` when `direction_semantics` is "travel". Decoded, not used by the engine
-    /// yet (the Swift core does not read it either); nil today.
+    /// The feed's `bearing` when `direction_semantics` is "travel" (SPEC 2): `bearing` is then this value. Null for an
+    /// OSM bearing or none.
     val travelBearing: Double? = null,
     /// SPEC 1 optional future field `geometry_is_chord`. Decoded only.
     val geometryIsChord: Boolean? = null,

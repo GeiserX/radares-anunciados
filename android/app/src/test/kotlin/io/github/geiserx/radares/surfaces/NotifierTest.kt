@@ -12,6 +12,7 @@ import android.content.Context
 import androidx.car.app.notification.CarAppExtender
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
+import io.github.geiserx.radares.ui.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -82,5 +83,32 @@ class NotifierTest {
     fun withNotificationsOffThePostReportsIt() {
         shadowOf(nm).setNotificationsEnabled(false)
         assertEquals("notifications disabled", Notifier(context).post(text, "x#1", silent = false))
+    }
+
+    @Test
+    fun aSilentNoticeLeavesTheActiveWarningUp() {
+        val notifier = Notifier(context)
+        assertNull(notifier.post(text, "ahead#1", silent = false))
+        assertNull(notifier.post(text, "opposite#2", silent = true))
+        assertEquals(setOf("ahead#1", "opposite#2"), nm.activeNotifications.map { it.tag }.toSet())
+        // The next real warning takes the place of both.
+        assertNull(notifier.post(text, "next#3", silent = false))
+        assertEquals(listOf("next#3"), nm.activeNotifications.map { it.tag })
+    }
+
+    @Test
+    fun theEndOfTheDriveClearsEveryRadarAndNothingElse() {
+        val notifier = Notifier(context)
+        notifier.post(text, "ahead#1", silent = false)
+        notifier.post(text, "opposite#2", silent = true)
+        nm.notify(Notifier.HEALTH_ID, Notifier.driveNotification(context))
+        notifier.removeAllRadars()
+        assertEquals(listOf(Notifier.HEALTH_ID), nm.activeNotifications.map { it.id })
+    }
+
+    @Test
+    fun aTapOnTheDrivingNoticeShowsTheApp() {
+        val intent = shadowOf(Notifier.driveNotification(context).contentIntent).savedIntent
+        assertEquals(MainActivity::class.java.name, intent.component?.className)
     }
 }

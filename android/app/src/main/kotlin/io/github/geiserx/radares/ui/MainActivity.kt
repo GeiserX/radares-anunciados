@@ -5,8 +5,10 @@
 
 package io.github.geiserx.radares.ui
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -40,7 +42,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // The app is dark whatever the phone's theme is: light icons in both bars.
+        enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         val graph = RadaresApp.graph(this)
         setContent {
             RadaresTheme {
@@ -49,6 +52,8 @@ class MainActivity : ComponentActivity() {
                     Onboarding(onDone = {
                         graph.prefs.edit { putBoolean(AppGraph.KEY_ONBOARDED, true) }
                         WakeUps.register(this)
+                        // The first position arms the first parked fence: the next drive already has one to leave.
+                        graph.location.refresh()
                         onboarded = true
                     })
                 } else {
@@ -66,6 +71,8 @@ class MainActivity : ComponentActivity() {
         val graph = RadaresApp.graph(this)
         // A permission granted in Settings since the last visit: register the wake-ups again.
         WakeUps.register(this)
+        // A fence left where the car no longer is moves here.
+        graph.location.refresh()
         io.execute {
             graph.installSnapshotIfNeeded()
             graph.feed.loadIfNeeded()
@@ -82,6 +89,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Tabs(graph: AppGraph, onReonboard: () -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val session = rememberMapSession(graph)
     val tabs = listOf(
         R.string.tab_map to R.drawable.ic_tab_map,
         R.string.tab_status to R.drawable.ic_tab_status,
@@ -103,7 +111,7 @@ private fun Tabs(graph: AppGraph, onReonboard: () -> Unit) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                0 -> MapScreen(graph)
+                0 -> MapScreen(graph, session)
                 1 -> EstadoScreen(graph, onReonboard)
                 else -> FuentesScreen(graph)
             }
