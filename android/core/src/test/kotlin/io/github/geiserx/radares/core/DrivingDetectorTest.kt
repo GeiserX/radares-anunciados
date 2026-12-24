@@ -16,11 +16,12 @@ class DrivingDetectorTest {
     fun threeFastFixesStartADrive() {
         val d = DrivingDetector()
         assertEquals(DriveSignal.NONE, d.ingest(fix(0.0, 7.0)))
-        assertEquals(DriveSignal.NONE, d.ingest(fix(1.0, 2.0)), "a slow fix does not count")
+        assertEquals(DriveSignal.NONE, d.ingest(fix(1.0, 2.0)), "a slow fix resets the count")
         assertEquals(DriveSignal.NONE, d.ingest(fix(2.0, 7.0)))
-        assertEquals(DriveSignal.STARTED, d.ingest(fix(3.0, 6.0)))
+        assertEquals(DriveSignal.NONE, d.ingest(fix(3.0, 6.0)), "only two consecutive fast fixes so far")
+        assertEquals(DriveSignal.STARTED, d.ingest(fix(4.0, 6.0)))
         assertEquals(DrivingDetector.Phase.Driving, d.phase)
-        assertEquals(DriveSignal.NONE, d.ingest(fix(4.0, 30.0)))
+        assertEquals(DriveSignal.NONE, d.ingest(fix(5.0, 30.0)))
     }
 
     @Test

@@ -30,13 +30,14 @@ class SpeedEstimator {
 
     companion object {
         /// The displacement from the most recent of `earlier` far enough behind to stand out of the GPS error of both
-        /// fixes. The most recent one, so the figure falls as soon as the car stops. No fix that far behind for
+        /// fixes together: a parked phone whose position jumps from one edge of its accuracy circle to the other has
+        /// not moved. The most recent one, so the figure falls as soon as the car stops. No fix that far behind for
         /// `derivedStillSeconds` means standing still, unless the positions are too coarse to say even that.
         internal fun derived(fix: Fix, earlier: List<Fix>): Double? {
             fun seconds(other: Fix) = fix.timestamp.secondsSince(other.timestamp)
             val baseline = earlier.lastOrNull { other ->
                 seconds(other) > 0 && Geo.distance(other.coordinate, fix.coordinate) >=
-                    maxOf(Thresholds.courseFallbackMinM, fix.horizontalAccuracy, other.horizontalAccuracy)
+                    max(Thresholds.courseFallbackMinM, fix.horizontalAccuracy + other.horizontalAccuracy)
             }
             if (baseline != null) {
                 val speed = Geo.distance(baseline.coordinate, fix.coordinate) / seconds(baseline)

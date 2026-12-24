@@ -461,11 +461,14 @@ public actor LocationCoordinator {
     /// A scene came to the front, the phone's or CarPlay's (`LocationRules.foregroundStart`): arm if needed, then probe
     /// under Always, or drive under While Using. The background activity session is taken here, the only place iOS
     /// honours it, also for a probe or a drive a wake-up had already started; and a stream that died is restarted.
-    public func startForegroundDriveIfWanted() async {
+    /// `carPlay`: the car's scene connected, which also happens with the phone locked and the app in the background. Under
+    /// Always it probes there too, without that session, like a wake-up does; under While Using iOS allows no start.
+    public func startForegroundDriveIfWanted(carPlay: Bool = false) async {
         await awaitBootstrap()
         await reconcileWarnings()
         let authorization = await authorization()
-        guard await environment.isForeground() else { return }
+        let foreground = await environment.isForeground()
+        guard foreground || (carPlay && authorization == .always) else { return }
         switch LocationRules.foregroundStart(
             authorization: authorization, warningsEnabled: warningsEnabled, pausedToday: pausedToday, state: state
         ) {
@@ -474,7 +477,7 @@ public actor LocationCoordinator {
             await startDrive(reason: .foreground)
         case .probe:
             logger.info("foreground start: probing")
-            await beginProbe(wake: nil, at: Date(), foreground: true)
+            await beginProbe(wake: nil, at: Date(), foreground: true, holdsActivity: foreground)
         case .none:
             guard state != .idle else { return }
             if probe != nil {
@@ -482,6 +485,7 @@ public actor LocationCoordinator {
                 extendProbe(by: Thresholds.probeForegroundSeconds)
             }
             healStream()
+            guard foreground else { return }
             await driveSession.holdBackgroundActivity()
             // It ended meanwhile: nothing would release the session.
             if case .idle = state { await driveSession.releaseBackgroundActivity() }
@@ -510,12 +514,13 @@ public actor LocationCoordinator {
         noteFix(fix)
         guard !state.isDriveOn, wantsAlways, let wakeUps else { return }
         let (present, spent, center) = await MainActor.run { (wakeUps.parkedConditionPresent, wakeUps.parkedFenceSpent, wakeUps.fenceCenter) }
-        let recent = LocationRules.fencePosition([fix], now: Date()) != nil
-        let leftBehind = recent && (center.map { Geo.distance($0, fix.coordinate) > Thresholds.fenceRadiusM } ?? true)
         // Opening the app probes at once, so a first install is already probing here: it gets its fence all the same. One
         // that exists is moved only when idle; the end of the probe moves it anyway.
-        guard !state.isDriveOn, !present || (state == .idle && (spent || leftBehind)) else { return }
-        await rearmFence(at: fix.coordinate)
+        // `noteFix` kept the newer one of this fix and the last: a cached position never moves the fence back.
+        guard !state.isDriveOn, let here = LocationRules.initialFence(
+            newest: lastFix ?? fix, present: present, spent: spent, center: center, idle: state == .idle, now: Date()
+        ) else { return }
+        await rearmFence(at: here)
         logger.info("parked fence armed at the initial position")
     }
 
@@ -561,7 +566,9 @@ public actor LocationCoordinator {
 
     // MARK: Probe (design 3.1, probing)
 
-    private func beginProbe(wake: WakeSource?, at date: Date, foreground: Bool = false) async {
+    /// `foreground`: a scene started it, so it waits longer. `holdsActivity`: the app is in front, so the background
+    /// activity session can be taken; taken in the background iOS ignores it and the next real one would be skipped.
+    private func beginProbe(wake: WakeSource?, at date: Date, foreground: Bool = false, holdsActivity: Bool = false) async {
         guard case .idle = state else { return }
         setState(.probing)
         let now = Date()
@@ -592,7 +599,7 @@ public actor LocationCoordinator {
         }
         self.probe = probe
         logger.info("probe started, wake \(String(describing: wake), privacy: .public), foreground \(foreground, privacy: .public)")
-        if foreground {
+        if holdsActivity {
             await driveSession.holdBackgroundActivity()
             if case .idle = state { await driveSession.releaseBackgroundActivity() }
         }
@@ -600,7 +607,7 @@ public actor LocationCoordinator {
 
     private func extendProbe(by seconds: Double) {
         guard let current = probe else { return }
-        probe?.deadline = max(current.deadline, Date().addingTimeInterval(seconds))
+        probe?.deadline = LocationRules.extendedDeadline(current.deadline, startedAt: current.startedAt, by: seconds, now: Date())
     }
 
     /// A wake-up names the drive; a probe the user started and no wake-up joined is a foreground start.
@@ -723,7 +730,7 @@ public actor LocationCoordinator {
             let held = await driveSession.backgroundActivityHeld
             AppLog.shared.post(await driveSession.end(keepingBackgroundActivity: held))
             guard epoch == stateEpoch else { return }
-            await beginProbe(wake: nil, at: fix.timestamp, foreground: held)
+            await beginProbe(wake: nil, at: fix.timestamp, foreground: held, holdsActivity: held)
             await probeFix(fix)
             return
         }

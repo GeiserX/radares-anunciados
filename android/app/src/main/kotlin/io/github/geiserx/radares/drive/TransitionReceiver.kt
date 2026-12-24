@@ -22,14 +22,22 @@ class TransitionReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        /** Every event of the batch, oldest first: Play Services holds events back and delivers several at once. */
+        /**
+         * Every event of the batch, oldest first: Play Services holds events back and delivers several at once. A vehicle
+         * the phone already walked away from starts nothing: the service starts after this returns, so it would never
+         * hear of the walk. A STILL after the vehicle is a red light, and the drive starts.
+         */
         fun handle(context: Context, events: List<ActivityTransitionEvent>) {
             val bootMillis = System.currentTimeMillis() - SystemClock.elapsedRealtimeNanos() / 1_000_000
-            for (event in events.sortedBy { it.elapsedRealTimeNanos }) {
+            val ordered = events.sortedBy { it.elapsedRealTimeNanos }
+            val lastWalk = ordered.indexOfLast {
+                it.activityType == DetectedActivity.ON_FOOT && it.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER
+            }
+            for ((i, event) in ordered.withIndex()) {
                 WakeUps.noteTransition(context, event.activityType, event.transitionType, bootMillis + event.elapsedRealTimeNanos / 1_000_000)
                 if (event.transitionType != ActivityTransition.ACTIVITY_TRANSITION_ENTER) continue
                 when (event.activityType) {
-                    DetectedActivity.IN_VEHICLE -> DriveService.start(context, Wake.InVehicle)
+                    DetectedActivity.IN_VEHICLE -> if (i > lastWalk) DriveService.start(context, Wake.InVehicle)
                     DetectedActivity.ON_FOOT -> DriveService.notify(context, Wake.OnFoot)
                     DetectedActivity.STILL -> DriveService.notify(context, Wake.Still)
                 }

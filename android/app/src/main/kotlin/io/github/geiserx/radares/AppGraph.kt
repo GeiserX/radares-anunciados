@@ -46,7 +46,7 @@ class AppGraph(val context: Context) {
             prefs = prefs,
             permitted = { LocationAccess.of(context) == LocationAccess.READY },
             driveOn = { driveOn.value },
-            fenceAt = { WakeUps.parkedPosition(context) },
+            fenceAt = { WakeUps.armedFence(context) },
             armFence = { WakeUps.armFence(context, it) },
             startDrive = { DriveService.start(context, Wake.Foreground) },
         )

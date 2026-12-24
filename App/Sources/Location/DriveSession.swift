@@ -105,6 +105,8 @@ public actor DriveSession {
     private let engineEnabled: Bool
     private let defaults: UserDefaults
     private let makesBackgroundSessions: Bool
+    /// Where every event of the drive goes: the dispatcher; a test records them.
+    private let deliver: @Sendable (AlertEvent, Fix?) async -> Void
 
     public private(set) var persisted: PersistedDrive?
     private var engine: AlertEngine?
@@ -134,8 +136,12 @@ public actor DriveSession {
     private var metresSinceFirstFix: Double = 0
     private var firstWarnAfterWakeM: Double?
 
-    /// `suiteName` is for tests; the app uses the standard defaults.
-    public init(suiteName: String? = nil) {
+    /// `suiteName` and `deliver` are for tests; the app uses the standard defaults and the dispatcher.
+    init(
+        suiteName: String? = nil,
+        deliver: @escaping @Sendable (AlertEvent, Fix?) async -> Void = { await AlertDispatcher.shared.handle($0, at: $1) }
+    ) {
+        self.deliver = deliver
         makesBackgroundSessions = suiteName == nil
         defaults = suiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
         engineEnabled = !defaults.bool(forKey: Self.stateMachineOnlyArgument)
@@ -297,14 +303,14 @@ public actor DriveSession {
             AppLog.shared.post(.fix(speedMps: fix.speed, horizontalAccuracy: fix.horizontalAccuracy, isStationary: fix.isStationary))
         }
         guard !paused else { return [] }
-        refreshEngineFeed(now: now)
+        let closed = refreshEngineFeed(now: now)
         guard let engine else { return [] }
         if engineEnabled, !surfacesStarted {
             // The first fix of the drive in this process: the once-per-drive audio fallback takes its session here.
             surfacesStarted = true
             await surfaces.enqueue { await AlertDispatcher.shared.driveDidStart() }
         }
-        let events = engine.ingest(fix)
+        let events = closed + engine.ingest(fix)
         if !events.isEmpty {
             await dispatch(events, ledger: engine.ledger, at: fix)
         }
@@ -369,19 +375,21 @@ public actor DriveSession {
     }
 
     /// Before each fix: a feed downloaded mid-drive replaces the engine's radars and keeps what it already said; a drive
-    /// that found no feed asks again now and then instead of staying mute to the end.
-    private func refreshEngineFeed(now: Date) {
+    /// that found no feed asks again now and then instead of staying mute to the end. Returns the `.passed` events of the
+    /// warned radars the new feed no longer has.
+    private func refreshEngineFeed(now: Date) -> [AlertEvent] {
         guard let engine else {
             if engineLoad == nil, now.timeIntervalSince(lastEngineLoadAt ?? .distantPast) >= Self.engineRetrySeconds {
                 loadEngine(resuming: resumedDrive)
             }
-            return
+            return []
         }
         let feed = CurrentFeed.shared.current
-        guard feed.generation != engineFeed, let store = feed.store else { return }
+        guard feed.generation != engineFeed, let store = feed.store else { return [] }
         engineFeed = feed.generation
-        engine.replace(store: store, roads: feed.roads)
+        let closed = engine.replace(store: store, roads: feed.roads)
         logger.info("feed swapped mid-drive: \(store.count, privacy: .public) radars")
+        return closed
     }
 
     /// The one decoded feed of the process (`CurrentFeed`, loaded at launch step 4; the app lane copies the bundled
@@ -419,6 +427,7 @@ public actor DriveSession {
         if Self.persistsLedger(after: events.map(\.kind), force: force) {
             Self.persist(ledger)
         }
+        let deliver = deliver
         for event in events {
             switch event.kind {
             case .warn(let level):
@@ -437,7 +446,7 @@ public actor DriveSession {
             case .driveEnded:
                 break
             }
-            await surfaces.enqueue { await AlertDispatcher.shared.handle(event, at: fix) }
+            await surfaces.enqueue { await deliver(event, fix) }
         }
     }
 

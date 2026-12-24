@@ -21,13 +21,10 @@ struct MapView: View {
     @State private var following = true
     /// What is drawn, and the query it answers: computed when the query moves, not on every tick.
     @State private var items: [MapRules.Item] = []
-    @State private var drawn: (query: MapRules.Query, store: ObjectIdentifier)?
-    @State private var nearestIdle: Nearest?
-
-    private struct Nearest {
-        var radar: Radar
-        var metres: Double
-    }
+    @State private var drawn: (query: MapRules.Query, inputs: MapRules.Inputs)?
+    /// The nearest radar to the user, and what it was computed from.
+    @State private var nearestIdle: MapRules.Nearest?
+    @State private var nearestInputs: MapRules.Inputs?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -136,7 +133,8 @@ struct MapView: View {
                 if previous == nil { position = Self.around(now) } else { centre(on: now) }
             }
             refreshNearest()
-        } else if nearestIdle == nil {
+        } else if nearestIdle == nil || nearestInputs != inputs {
+            // Parked: a new feed or a new day changes the answer without any movement.
             refreshNearest()
         }
         refreshItems()
@@ -148,36 +146,63 @@ struct MapView: View {
         }
     }
 
+    /// What the lists depend on besides the position; nil before the first feed.
+    private var inputs: MapRules.Inputs? {
+        model.store.map { MapRules.Inputs(store: $0, generation: CurrentFeed.shared.current.generation, now: Date()) }
+    }
+
     /// What the map draws (`MapRules.nearby`), with the road from the sidecar under each stretch.
     private func refreshItems() {
         guard let store = model.store else { return }
+        // One read, so the roads drawn are the ones of the generation noted.
+        let (feed, now) = (CurrentFeed.shared.current, Date())
+        let inputs = MapRules.Inputs(store: store, generation: feed.generation, now: now)
         let query = visible ?? MapRules.Query(centre: me ?? Self.madrid, radius: Thresholds.mapRadiusM)
-        if let drawn, drawn.store == ObjectIdentifier(store), drawn.query.covers(query) { return }
-        let roads = CurrentFeed.shared.roads
-        items = MapRules.nearby(store: store, centre: query.centre, radius: query.drawnRadius, on: Date()) { roads?.line(for: $0)?.vertices }
-        drawn = (query, ObjectIdentifier(store))
+        if let drawn, drawn.inputs == inputs, drawn.query.covers(query) { return }
+        items = MapRules.nearby(store: store, centre: query.centre, radius: query.drawnRadius, on: now) { feed.roads?.line(for: $0)?.vertices }
+        drawn = (query, inputs)
     }
 
-    /// Without a drive: the nearest radar to the user that can warn today, within the map radius.
+    /// The nearest radar to the user that can warn today, within the map radius.
     private func refreshNearest() {
         guard let me, let store = model.store else { return }
+        nearestInputs = inputs
         nearestIdle = store.candidates(near: me, within: Thresholds.mapRadiusM, on: Date())
-            .map { Nearest(radar: $0, metres: RadarStore.gateDistance(from: me, to: $0)) }
+            .map { MapRules.Nearest(radar: $0, metres: RadarStore.gateDistance(from: me, to: $0)) }
             .min { $0.metres < $1.metres }
     }
 
-    /// Driving: the engine's next radar and its distance (design 4.4).
-    private var nearest: Nearest? {
-        if let snapshot = model.driveSnapshot {
-            guard let next = snapshot.next, let metres = snapshot.distanceMetres else { return nil }
-            return Nearest(radar: next, metres: metres)
-        }
-        return nearestIdle
-    }
+    private var nearest: MapRules.Nearest? { MapRules.nearest(snapshot: model.driveSnapshot, idle: nearestIdle) }
 }
 
 /// The map's pure rules, testable without SwiftUI (design 4.4).
 enum MapRules {
+    /// What the drawn items and the nearest radar depend on besides the position: the radars, the road sidecar (it
+    /// moves the feed's generation without a new store) and the day in Spain, which starts and ends announced radars.
+    struct Inputs: Equatable {
+        private let store: ObjectIdentifier
+        private let generation: Int
+        private let day: Date
+
+        init(store: RadarStore, generation: Int, now: Date) {
+            self.store = ObjectIdentifier(store)
+            self.generation = generation
+            day = FeedDecoder.madridCalendar.startOfDay(for: now)
+        }
+    }
+
+    struct Nearest: Equatable {
+        var radar: Radar
+        var metres: Double
+    }
+
+    /// The card's radar: during a drive the engine's next one and its distance (design 4.4). The engine looks no further
+    /// than its warn distance, so with nothing there, and without a drive, the nearest one within the map radius.
+    static func nearest(snapshot: DriveSnapshot?, idle: Nearest?) -> Nearest? {
+        guard let next = snapshot?.next, let metres = snapshot?.distanceMetres else { return idle }
+        return Nearest(radar: next, metres: metres)
+    }
+
     /// A region of the map, as a centre and the radius of the box around it.
     struct Query: Equatable {
         var centre: Coordinate

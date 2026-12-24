@@ -40,6 +40,26 @@ class TransitionsTest {
     }
 
     @Test
+    fun aVehicleAlreadyWalkedAwayFromStartsNoDrive() {
+        TransitionReceiver.handle(context, listOf(event(ON_FOOT, 20), event(IN_VEHICLE, 10)))
+        assertNull(app.nextStartedService)
+        assertFalse(DriveService.recentInVehicle(context))
+    }
+
+    @Test
+    fun aVehicleAfterTheWalkStartsTheDriveOnce() {
+        TransitionReceiver.handle(context, listOf(event(IN_VEHICLE, 10), event(ON_FOOT, 20), event(IN_VEHICLE, 30), event(STILL, 40)))
+        assertEquals(DriveService::class.java.name, app.nextStartedService?.component?.className)
+        assertNull(app.nextStartedService)
+    }
+
+    @Test
+    fun theEndOfAWalkIsNoWalk() {
+        TransitionReceiver.handle(context, listOf(event(IN_VEHICLE, 10), event(ON_FOOT, 20, ACTIVITY_TRANSITION_EXIT)))
+        assertEquals(DriveService::class.java.name, app.nextStartedService?.component?.className)
+    }
+
+    @Test
     fun aStillFromBeforeTheProbeSaysNothingAboutIt() {
         WakeUps.noteTransition(context, STILL, ACTIVITY_TRANSITION_ENTER, 1_000)
         assertTrue(DriveService.isStationary(context, 0))

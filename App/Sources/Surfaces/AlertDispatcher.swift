@@ -61,6 +61,8 @@ public final class AlertDispatcher {
     private let voiceDeadline: Duration
     /// The notification on screen per radar id, so a late voice failure never brings back a warning already passed.
     private var onScreen: [String: String] = [:]
+    /// The last use of the notifications: posts and removals run one at a time, in the order they were asked for.
+    private var lastNotificationUse: Task<Void, Never>?
     private let logger = Logger(subsystem: "io.github.geiserx.radares", category: "dispatch")
 
     init(
@@ -85,7 +87,7 @@ public final class AlertDispatcher {
         case .passed:
             if let id = event.radar?.id {
                 onScreen[id] = nil
-                await notifier.removeRadarNotifications(except: nil, radarID: id)
+                await useNotifications { await $0.removeRadarNotifications(except: nil, radarID: id) }
             }
         case .stretchExited:
             if voiceEnabled, let phrase = event.phrase {
@@ -94,6 +96,18 @@ public final class AlertDispatcher {
         case .driveEnded:
             await useVoice { await $0.endDrive() }
         }
+    }
+
+    /// Runs `use` after every earlier post and removal has finished, and returns its result. A post suspends between its
+    /// checks and the moment iOS has it; a removal in that gap would find nothing and the post would land after it.
+    private func useNotifications<T: Sendable>(_ use: @escaping @MainActor (any WarningNotifications) async -> T) async -> T {
+        let (previous, notifier) = (lastNotificationUse, notifier)
+        let task = Task { @MainActor in
+            await previous?.value
+            return await use(notifier)
+        }
+        lastNotificationUse = Task { _ = await task.value }
+        return await task.value
     }
 
     /// Queues a use of the voice and returns; one that does not finish in time stops holding the queue.
@@ -145,9 +159,13 @@ public final class AlertDispatcher {
 
     /// The voice did not come: the same notification again, with the default sound, while its radar is still ahead.
     private func soundInstead(_ phrase: Phrase?, id: String, for event: AlertEvent) async {
-        guard let phrase, let radarID = event.radar?.id, onScreen[radarID] == id else { return }
-        logger.warning("no voice for \(radarID, privacy: .public): sounding the notification")
-        _ = await notifier.post(phrase, id: id, silent: false, voiceEnabled: true, voiceFailed: true)
+        guard let phrase, let radarID = event.radar?.id else { return }
+        await useNotifications { [weak self] notifier in
+            // Asked when its turn comes: the radar may have been passed while an earlier post was on its way.
+            guard let self, onScreen[radarID] == id else { return }
+            logger.warning("no voice for \(radarID, privacy: .public): sounding the notification")
+            _ = await notifier.post(phrase, id: id, silent: false, voiceEnabled: true, voiceFailed: true)
+        }
     }
 
     private func log(_ event: AlertEvent, level: Level, fix: Fix?, sinks: [SinkOutcome], phrase: Phrase?) {
@@ -173,7 +191,10 @@ public final class AlertDispatcher {
     /// The Time Sensitive notification, unconditional: every warning posts one; every `.visual` one silently.
     private func post(_ phrase: Phrase?, id: String, silent: Bool) async -> SinkOutcome? {
         guard let phrase else { return nil }
-        let error = await notifier.post(phrase, id: id, silent: silent, voiceEnabled: voiceEnabled, voiceFailed: false)
+        let voiceEnabled = voiceEnabled
+        let error = await useNotifications {
+            await $0.post(phrase, id: id, silent: silent, voiceEnabled: voiceEnabled, voiceFailed: false)
+        }
         return SinkOutcome(sink: .notification, ok: error == nil, detail: error.map { String(describing: $0) })
     }
 

@@ -59,6 +59,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.flowWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.geiserx.radares.AppGraph
 import io.github.geiserx.radares.BuildConfig
@@ -194,9 +195,10 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
         viewport.value = map.boundingBox.let { MapBox(south = it.latSouth, north = it.latNorth, west = it.lonWest, east = it.lonEast) }
     }
 
-    fun showPosition(fix: Fix) {
+    /** Null when the position is too old to be "here": the dot goes and the map stays where it is. */
+    fun showPosition(fix: Fix?) {
         puck.fix = fix
-        if (camera.following) centreOn(fix.coordinate) else map.postInvalidate()
+        if (fix != null && camera.following) centreOn(fix.coordinate) else map.postInvalidate()
     }
 
     /** The finger wins: a glide still running would pull the map back under it. */
@@ -362,11 +364,12 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
         }
     }
 
-    LaunchedEffect(session, me) { me?.let(session::showPosition) }
+    LaunchedEffect(session, me) { session.showPosition(me) }
 
     // At most four times a second, however fast the finger moves; the last position always counts (conflate).
-    LaunchedEffect(session, locale) {
-        combine(session.viewport, graph.feed.store) { box, radars -> box to radars }.conflate().collect { (box, radars) ->
+    // A new day in Madrid draws again too: an announcement may start or end with nothing else changed.
+    LaunchedEffect(session, locale, lifecycle) {
+        combine(session.viewport, graph.feed.store, madridDays().flowWithLifecycle(lifecycle)) { box, radars, _ -> box to radars }.conflate().collect { (box, radars) ->
             if (box == null || radars == null) return@collect
             val visible = withContext(Dispatchers.Default) { visibleRadars(radars, box, Instant.now()) }
             session.showRadars(visible, locale)

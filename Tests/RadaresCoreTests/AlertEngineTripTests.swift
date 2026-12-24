@@ -138,7 +138,8 @@ final class AlertEngineTripTests: XCTestCase {
             events += engine.ingest(fix)
             if i == 20 {
                 XCTAssertEqual(warnings(events), [.full])
-                engine.replace(store: RadarStore(radars: [makeRadar(id: "old", start: gate), makeRadar(id: "new", start: next)]), roads: nil)
+                let closed = engine.replace(store: RadarStore(radars: [makeRadar(id: "old", start: gate), makeRadar(id: "new", start: next)]), roads: nil)
+                XCTAssertTrue(closed.isEmpty, "the warned radar is still in the feed")
             }
         }
         XCTAssertEqual(events.map { "\($0.kind == .passed ? "passed" : "warn") \($0.radar?.id ?? "-")" }, ["warn old", "passed old", "warn new", "passed new"])
@@ -149,8 +150,22 @@ final class AlertEngineTripTests: XCTestCase {
         _ = drive(engine, Array(straightFixes(gate: gate, course: 90, speed: 25, metresBefore: 1000, metresAfter: 0).prefix(20)))
         XCTAssertNil(engine.ledger.entry(for: "old")?.passedAt)
         XCTAssertEqual(engine.ledger.entries.count, 1)
-        engine.replace(store: RadarStore(radars: []), roads: nil)
+        let closed = engine.replace(store: RadarStore(radars: []), roads: nil)
         XCTAssertNotNil(engine.ledger.entry(for: "old")?.passedAt)
+        XCTAssertEqual(closed.map(\.kind), [.passed], "the surfaces take its notification down")
+        XCTAssertEqual(closed.first?.radar?.id, "old")
+        XCTAssertNil(closed.first?.phrase, "silently")
+        XCTAssertNotEqual(engine.snapshot.content.phase, .passed, "nobody drove past it")
+        XCTAssertTrue(engine.replace(store: RadarStore(radars: []), roads: nil).isEmpty, "once")
+    }
+
+    /// The opposite flow of a high-confidence bearing posted nothing, so there is nothing to take down.
+    func testAHiddenRadarTheNewFeedDroppedIsClosedWithoutAnEvent() {
+        let engine = engine([makeRadar(id: "hidden", start: gate)], ledger: PassLedger(entries: [
+            PassLedger.Entry(id: "hidden", firedAt: t0, level: .visual, hidden: true, opposite: true),
+        ]))
+        XCTAssertTrue(engine.replace(store: RadarStore(radars: []), roads: nil).isEmpty)
+        XCTAssertNotNil(engine.ledger.entry(for: "hidden")?.passedAt)
     }
 }
 

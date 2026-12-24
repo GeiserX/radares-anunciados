@@ -87,8 +87,9 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         // The phone is on CarPlay: Estado's CarPlay row now expects the setting, and a pre-0.1.2 grant gets `.carPlay`.
         Notifier.noteCarPlaySeen()
         Task { await Notifier.shared.addCarPlayToGrantedAuthorization() }
-        // The phone met the car: the drive is about to start, or already did without a wake-up.
-        Task { await LocationCoordinator.shared.startForegroundDriveIfWanted() }
+        // The phone met the car: the drive is about to start, or already did without a wake-up. The phone is often locked
+        // in a pocket by now, so this does not ask for the app in the foreground.
+        Task { await LocationCoordinator.shared.startForegroundDriveIfWanted(carPlay: true) }
         // "Probar aviso": the same self-test as the Estado button, so the driver sees the warning reach the car
         // screen once; it changes no setting.
         let selfTest = CPTextButton(title: Phrasing.isEnglish(.autoupdatingCurrent) ? "Test warning" : "Probar aviso", textStyle: .normal) { _ in

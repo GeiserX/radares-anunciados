@@ -140,9 +140,14 @@ class DriveController(
             }
             Wake.Still -> Unit
             Wake.InVehicle, Wake.Fence, Wake.Foreground, Wake.SelfTest -> {
-                if (driveOn) return
-                if (state == State.Idle) beginProbe(wake, now)
-                if (wake == Wake.InVehicle || wake == Wake.Foreground || recentInVehicle()) startDrive()
+                if (!driveOn) {
+                    if (state == State.Idle) beginProbe(wake, now)
+                    if (wake == Wake.InVehicle || wake == Wake.Foreground || recentInVehicle()) startDrive()
+                }
+                // The open app already counted the three fast fixes: this drive moves, however slow the traffic is now.
+                if (wake == Wake.Foreground && state == State.Driving && detector.phase == DrivingDetector.Phase.Idle) {
+                    detector = DrivingDetector(DrivingDetector.Phase.Driving)
+                }
             }
         }
     }
@@ -182,9 +187,13 @@ class DriveController(
         return true
     }
 
-    /** A new feed arrived: the drive in progress reads it from the next fix, and what already fired stays fired. */
+    /**
+     * A new feed arrived: the drive in progress reads it from the next fix, and what already fired stays fired. A
+     * warned radar the new feed no longer has is closed, and its notification goes.
+     */
     fun replaceStore(store: RadarStore) {
-        engine?.replace(store)
+        val engine = engine ?: return
+        dispatch(engine.replace(store), engine, null)
     }
 
     fun onFix(fix: Fix) {
@@ -276,8 +285,8 @@ class DriveController(
         }
         events.probe("driving", probeMaxSpeed, secondsSinceWake())
         state = State.Driving
-        // A motion-started drive: the detector starts idle and counts its own three fast fixes; its pause rules
-        // apply from then on, and the ON_FOOT transition and the pause timer cover the time before.
+        // A drive a transition started: the detector starts idle and counts its own three fast fixes; its pause rules
+        // apply from then on, and the ON_FOOT transition and the never_moved limit cover the time before.
         resetCounters()
         startedAt = clock()
         lastFastAt = startedAt

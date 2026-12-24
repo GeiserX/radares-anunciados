@@ -7,6 +7,7 @@ package io.github.geiserx.radares.core
 
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.engine.AlertEvent
+import io.github.geiserx.radares.core.engine.DrivePhase
 import io.github.geiserx.radares.core.engine.DriveSignal
 import io.github.geiserx.radares.core.engine.DrivingDetector
 import io.github.geiserx.radares.core.engine.Level
@@ -22,6 +23,7 @@ import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -133,7 +135,8 @@ class EngineTripTest {
             events += engine.ingest(fix)
             if (i == 20) {
                 assertEquals(listOf(Level.FULL), levels(events))
-                engine.replace(RadarStore(listOf(old, makeRadar(id = "new", start = Geo.destination(gate, 90.0, 3000.0)))))
+                val closed = engine.replace(RadarStore(listOf(old, makeRadar(id = "new", start = Geo.destination(gate, 90.0, 3000.0)))))
+                assertTrue(closed.isEmpty(), "the warned radar is still in the feed")
             }
         }
         assertEquals(listOf("warn old", "passed old", "warn new", "passed new"), events.map { "${if (it.kind == AlertEvent.Kind.Passed) "passed" else "warn"} ${it.radar?.id}" })
@@ -145,8 +148,12 @@ class EngineTripTest {
         drive(engine, straightFixes(gate, 90.0, 25.0, 1000.0, 0.0).take(20))
         val before = engine.ledger.entry("old") ?: error("never fired")
         assertNull(before.passedAt)
-        engine.replace(RadarStore(emptyList()))
+        val closed = engine.replace(RadarStore(emptyList()))
         assertNotNull(engine.ledger.entry("old")?.passedAt)
+        assertEquals(listOf("old"), closed.filter { it.kind == AlertEvent.Kind.Passed }.map { it.radar?.id }, "the surfaces take its notification down")
+        assertNull(closed.single().phrase, "silently")
+        assertNotEquals(DrivePhase.PASSED, engine.snapshot.content.phase, "nobody drove past it")
+        assertTrue(engine.replace(RadarStore(emptyList())).isEmpty(), "once")
     }
 
     @Test
@@ -197,6 +204,20 @@ class EngineTripTest {
             val here = Geo.destination(gate, (s * 97 % 360).toDouble(), 5.0)
             assertEquals(DriveSignal.NONE, wander.ingest(makeFix(here, t0.plusSeconds(s.toDouble()), speed = null, course = null)), "GPS wander is no drive")
         }
+    }
+
+    /// A parked phone jumping between two places 20 m apart, both inside its 10 m accuracy of where it is.
+    @Test
+    fun jitterInsideTheAccuracyOfBothFixesIsNotADrive() {
+        val d = DrivingDetector()
+        val e = SpeedEstimator()
+        for (s in 0 until 60) {
+            val f = fix(s * 2.0, if (s % 2 == 0) 9.9 else -9.9, accuracy = 10.0)
+            assertEquals(DriveSignal.NONE, d.ingest(f), "$s")
+            assertTrue((e.speed(f) ?: 0.0) < Thresholds.resumeSpeedMps, "$s")
+        }
+        val moving = DrivingDetector()
+        assertTrue((0 until 15).any { moving.ingest(fix(it * 2.0, it * 20.0, accuracy = 10.0)) == DriveSignal.STARTED }, "10 m/s at the same accuracy is a drive")
     }
 
     /// A STILL flag that outlived the stop: 15 m/s starts and keeps the drive; standing still with the flag pauses it.

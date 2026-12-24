@@ -95,17 +95,25 @@ public final class AlertEngine {
     }
 
     /// A fresh feed or sidecar mid-drive: the radars change, what already fired, the stretch the car is inside and the
-    /// approach histories stay, so nothing is said twice. A fired radar the new feed no longer has is closed silently.
-    public func replace(store: RadarStore, roads: RoadGeometry?) {
+    /// approach histories stay, so nothing is said twice. A fired radar the new feed no longer has is
+    /// closed here, because no later fix can see it pass: its `.passed` event is returned, with no sentence and no
+    /// "Radar superado" card, so the surfaces take its notification down.
+    public func replace(store: RadarStore, roads: RoadGeometry?) -> [AlertEvent] {
+        let old = self.store
         self.store = store
         self.roads = roads
         // A match remembers which polyline it was on; a new sidecar may order them differently.
         roadHistories = [:]
         let t = recentFixes.last?.timestamp ?? now()
+        var events: [AlertEvent] = []
         for id in passes.firedIds where store.radar(id: id) == nil && stretches.inside?.radar.id != id {
             passes.markPassed(id, now: t)
             passing.removeValue(forKey: id)
+            // A hidden fire posted nothing, as in a pass.
+            guard !passes.isHidden(id), let radar = old.radar(id: id) else { continue }
+            events.append(AlertEvent(kind: .passed, radar: radar, content: .watching(at: t, locale: locale)))
         }
+        return events
     }
 
     // MARK: Ingest

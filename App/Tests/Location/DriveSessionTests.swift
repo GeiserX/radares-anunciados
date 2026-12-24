@@ -157,6 +157,58 @@ final class DriveSessionTests: XCTestCase {
         XCTAssertEqual(after, [1, 2], "in order, the second after the first")
     }
 
+    /// A refreshed feed drops a radar already warned about: its `.passed` reaches the surfaces, or the notification
+    /// would stay on the screen.
+    func testARadarTheNewFeedDroppedIsTakenDown() async throws {
+        defaults.set(false, forKey: DriveSession.stateMachineOnlyArgument)
+        await CurrentFeed.shared.loadIfNeeded()
+        let before = try XCTUnwrap(CurrentFeed.shared.store)
+        let ledger = try? Data(contentsOf: AppPaths.passes)
+        defer {
+            CurrentFeed.shared.install(before)
+            if let ledger { try? ledger.write(to: AppPaths.passes) } else { try? FileManager.default.removeItem(at: AppPaths.passes) }
+        }
+        // In the Atlantic, far from every real radar.
+        let gate = Coordinate(latitude: 41.3, longitude: -20)
+        let radar = Radar(id: "dropped-\(UUID())", kind: .fixed, role: .point, start: gate, name: "test", source: "dgt", attribution: "")
+        CurrentFeed.shared.install(RadarStore(radars: [radar]))
+
+        let seen = Events()
+        let session = DriveSession(suiteName: suite) { event, _ in await seen.add(event) }
+        await session.begin(reason: .test, wakeAt: nil, backgroundActivity: false)
+        let ready = Date().addingTimeInterval(5)
+        while await session.snapshot == nil, Date() < ready { try? await Task.sleep(for: .milliseconds(10)) }
+
+        let start = Date()
+        func fix(_ i: Int) -> Fix {
+            Fix(
+                coordinate: Geo.destination(from: gate, bearingDegrees: 270, metres: 900 - Double(i) * 25),
+                timestamp: start.addingTimeInterval(Double(i)), speed: 25, course: 90, horizontalAccuracy: 5, isStationary: false
+            )
+        }
+        var warned = false
+        var i = 0
+        while !warned, i < 20 {
+            warned = await session.ingest(fix(i), paused: false).contains { $0.kind == .warn(.full) }
+            i += 1
+        }
+        XCTAssertTrue(warned)
+
+        CurrentFeed.shared.install(RadarStore(radars: []))
+        let events = await session.ingest(fix(i), paused: false)
+        XCTAssertEqual(events.map(\.kind), [.passed])
+        let limit = Date().addingTimeInterval(5)
+        while await seen.kinds.count < 2, Date() < limit { try? await Task.sleep(for: .milliseconds(10)) }
+        let kinds = await seen.kinds
+        XCTAssertEqual(kinds, [.warn(.full), .passed], "both reached the surfaces, in order")
+        _ = await session.end()
+    }
+
+    private actor Events {
+        var kinds: [AlertEvent.Kind] = []
+        func add(_ event: AlertEvent) { kinds.append(event.kind) }
+    }
+
     private actor Order {
         var seen: [Int] = []
         func add(_ n: Int) { seen.append(n) }

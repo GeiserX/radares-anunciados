@@ -107,6 +107,32 @@ final class MapRulesTests: XCTestCase {
         XCTAssertFalse(MapRules.Query(centre: leon, radius: 30_000).covers(moved(0, radius: 6_000)), "zoomed far in")
     }
 
+    /// What makes a parked map ask again: another feed, another sidecar (a new generation, the same store), another day.
+    func testTheListsAreAskedForAgainWhenTheFeedOrTheMadridDayChanges() {
+        let store = RadarStore(radars: [])
+        // 23:30 in Madrid on 23 October: an hour later it is another day there, and still the 23rd in UTC.
+        let evening = day(0).addingTimeInterval(23.5 * 3600)
+        let inputs = MapRules.Inputs(store: store, generation: 1, now: evening)
+        XCTAssertEqual(inputs, MapRules.Inputs(store: store, generation: 1, now: evening.addingTimeInterval(60)))
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: store, generation: 2, now: evening), "a new road sidecar")
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: RadarStore(radars: []), generation: 1, now: evening), "a new feed")
+        XCTAssertNotEqual(inputs, MapRules.Inputs(store: store, generation: 1, now: evening.addingTimeInterval(3600)), "past midnight in Madrid")
+    }
+
+    func testTheCardFallsBackToTheNearestRadarDuringADrive() {
+        let near = Radar(id: "near", kind: .fixed, role: .point, start: leon, name: "near", source: "dgt", attribution: "")
+        let next = Radar(id: "next", kind: .fixed, role: .point, start: leon, name: "next", source: "dgt", attribution: "")
+        let idle = MapRules.Nearest(radar: near, metres: 3000)
+        var snapshot = DriveSnapshot.empty(at: today)
+        XCTAssertEqual(MapRules.nearest(snapshot: nil, idle: idle), idle)
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), idle, "nothing within the engine's reach")
+        snapshot.next = next
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), idle, "no distance to show")
+        snapshot.distanceMetres = 800
+        XCTAssertEqual(MapRules.nearest(snapshot: snapshot, idle: idle), MapRules.Nearest(radar: next, metres: 800))
+        XCTAssertNil(MapRules.nearest(snapshot: .empty(at: today), idle: nil))
+    }
+
     func testTheScreenStaysOnDuringADriveAndAShortStop() {
         let now = Date(timeIntervalSince1970: 10_000)
         XCTAssertTrue(MapRules.keepsScreenAwake(.driving, now: now))

@@ -12,6 +12,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.location.Location
+import android.os.Handler
 import android.os.Looper
 import androidx.core.content.edit
 import com.google.android.gms.location.LocationCallback
@@ -84,6 +85,7 @@ class ForegroundLocation(
     private val prefs: SharedPreferences,
     private val permitted: () -> Boolean,
     private val driveOn: () -> Boolean,
+    /** Where the parked fence is registered; null without one, or while its registration is pending or failed. */
     private val fenceAt: () -> Coordinate?,
     private val armFence: (Coordinate) -> Unit,
     private val startDrive: () -> Unit,
@@ -100,6 +102,18 @@ class ForegroundLocation(
 
     private var speeds = SpeedEstimator()
     private var fastFixes = 0
+    private var fenceRetryAt: Instant? = null
+    private var fenceRetrySeconds = FENCE_RETRY_SECONDS
+
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Fixes can stop while the map stays open (a garage, a tunnel): the last one must not pass for "here" for ever. */
+    private val expiry = object : Runnable {
+        override fun run() {
+            dropStale()
+            main.postDelayed(this, EXPIRY_CHECK_MILLIS)
+        }
+    }
 
     /** The map came to the front (or the permission arrived while it was there). */
     fun start() {
@@ -107,10 +121,13 @@ class ForegroundLocation(
         dropStale()
         source.once(::receive)
         source.subscribe(::receive)
+        main.removeCallbacks(expiry)
+        main.postDelayed(expiry, EXPIRY_CHECK_MILLIS)
     }
 
     fun stop() {
         source.stop()
+        main.removeCallbacks(expiry)
         speeds = SpeedEstimator()
         fastFixes = 0
     }
@@ -150,8 +167,22 @@ class ForegroundLocation(
         }
         // Moving: the fence would be armed where the car no longer is a second later.
         if ((speed ?: 0.0) >= Thresholds.resumeSpeedMps) return
+        keepFenceAt(fix.coordinate)
+    }
+
+    /** Arms the parked fence here unless one is registered near; a registration that failed is tried again, less and less often. */
+    private fun keepFenceAt(here: Coordinate) {
+        val now = clock()
         val armed = fenceAt()
-        if (armed == null || Geo.distance(armed, fix.coordinate) >= Thresholds.fenceRadiusM / 2) armFence(fix.coordinate)
+        if (armed != null) {
+            fenceRetrySeconds = FENCE_RETRY_SECONDS
+            if (Geo.distance(armed, here) < Thresholds.fenceRadiusM / 2) return
+        } else if (fenceRetryAt?.isAfter(now) == true) {
+            return
+        }
+        fenceRetryAt = now.plusSeconds(fenceRetrySeconds)
+        fenceRetrySeconds = minOf(fenceRetrySeconds * 2, FENCE_RETRY_MAX_SECONDS)
+        armFence(here)
     }
 
     fun remember(at: Coordinate) {
@@ -176,5 +207,10 @@ class ForegroundLocation(
         const val FRESH_SECONDS = 120.0
         const val GOOD_ACCURACY_M = 100.0
         private const val REMEMBER_STEP_M = 50.0
+        private const val EXPIRY_CHECK_MILLIS = 5_000L
+
+        /** The wait after a fence registration, doubled each time it is found failed. */
+        const val FENCE_RETRY_SECONDS = 30L
+        const val FENCE_RETRY_MAX_SECONDS = 600L
     }
 }

@@ -9,6 +9,7 @@ import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.DrivePhase
 import io.github.geiserx.radares.core.engine.DriveSnapshot
+import io.github.geiserx.radares.core.feed.FeedDecoder
 import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.feed.isAlertable
 import io.github.geiserx.radares.core.model.Coordinate
@@ -16,7 +17,12 @@ import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.phrasing.Phrasing
 import io.github.geiserx.radares.drive.LocationAccess
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import java.time.Instant
+import java.time.LocalDate
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -56,6 +62,17 @@ fun visibleRadars(store: RadarStore, box: MapBox, now: Instant): List<Radar> {
             floor(r.start.longitude.coerceIn(box.west, box.east) / lonStep)
     }
 }
+
+/**
+ * The Europe/Madrid calendar day, and each new one: announcements start and end with it. Read once a minute rather than
+ * slept until midnight, because a delay does not count the time the phone sleeps.
+ */
+fun madridDays(clock: () -> Instant = Instant::now): Flow<LocalDate> = flow {
+    while (true) {
+        emit(FeedDecoder.madridDay(clock()))
+        delay(60_000)
+    }
+}.distinctUntilChanged()
 
 /** A power of two, so the grid changes only when the zoom does. */
 private fun cellSize(span: Double): Double = 2.0.pow(ceil(log2(max(span, 1e-6) / CELLS)))

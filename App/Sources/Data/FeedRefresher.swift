@@ -136,7 +136,7 @@ public final class FeedRefresher {
             switch try await FeedClient().fetch(ifNoneMatch: etag) {
             case .notModified:
                 feedAnswered = true
-                meta.checkedAt = now
+                meta.confirm(at: now)
                 meta.lastError = nil
                 meta.consecutiveFailures = 0
                 files.writeMeta(meta)
@@ -151,10 +151,10 @@ public final class FeedRefresher {
                         etag: newEtag,
                         lastModified: lastModified,
                         fetchedAt: now,
-                        checkedAt: now,
                         featureCount: feed.radars.count,
                         countsByKind: feed.countsByKind
                     )
+                    fresh.confirm(at: now)
                     // The sidecar's own ETag and dates are not the feed's: a new feed keeps them.
                     fresh.roadsEtag = meta.roadsEtag
                     fresh.roadsFetchedAt = meta.roadsFetchedAt

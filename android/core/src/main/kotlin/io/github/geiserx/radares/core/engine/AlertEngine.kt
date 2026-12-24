@@ -90,16 +90,23 @@ class AlertEngine(
         }
 
     /// A fresh feed mid-drive: the radars change, what already fired, the stretch the car is inside and the approach
-    /// histories stay, so nothing is said twice. A fired radar the new feed no longer has is closed silently.
-    fun replace(store: RadarStore) {
-        if (store === this.store) return
+    /// histories stay, so nothing is said twice. A fired radar the new feed no longer has is
+    /// closed here, because no later fix can see it pass: its `Passed` event is returned, with no sentence and no
+    /// "Radar superado" card, so the surfaces take its notification down.
+    fun replace(store: RadarStore): List<AlertEvent> {
+        if (store === this.store) return emptyList()
+        val old = this.store
         this.store = store
         val t = recentFixes.lastOrNull()?.timestamp ?: now()
+        val events = mutableListOf<AlertEvent>()
         for (id in passes.firedIds) {
             if (store.radar(id) != null || stretches.inside?.radar?.id == id) continue
             passes.markPassed(id, t)
             passing.remove(id)
+            val radar = old.radar(id) ?: continue
+            events.add(AlertEvent(kind = AlertEvent.Kind.Passed, radar = radar, content = DriveContent.watching(t, locale)))
         }
+        return events
     }
 
     // Ingest

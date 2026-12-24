@@ -230,6 +230,27 @@ class DriveServiceTest {
     }
 
     @Test
+    fun aDriveTheOpenAppConfirmedOutlivesSlowTraffic() {
+        controller.onWake(Wake.Foreground)
+        for (i in 1..400) second(i, 2.0)
+        assertEquals(DriveController.State.Driving, controller.state, events.rows.toString())
+        assertEquals(0, stops)
+        // Its pause rules apply from the first fix.
+        second(401, 0.0, stationary = true)
+        assertTrue(controller.state is DriveController.State.Paused, controller.state.toString())
+    }
+
+    @Test
+    fun theOpenAppConfirmsADriveATransitionStarted() {
+        controller.onWake(Wake.InVehicle)
+        second(1, 2.0)
+        controller.onWake(Wake.Foreground)
+        for (i in 2..400) second(i, 2.0)
+        assertEquals(DriveController.State.Driving, controller.state, events.rows.toString())
+        assertEquals(1, events.rows.count { it == "driveStarted" })
+    }
+
+    @Test
     fun aFeedDownloadedMidDriveIsReadFromTheNextFix() {
         controller.onWake(Wake.InVehicle)
         val radar = Radar(

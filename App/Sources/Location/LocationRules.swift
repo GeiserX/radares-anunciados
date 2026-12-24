@@ -43,8 +43,13 @@ enum LocationRules {
     /// The deadline of a probe after a fix at `speed`: another `probeSeconds` while something moves, up to `probeMaxSeconds`.
     static func probeDeadline(_ deadline: Date, startedAt: Date, speed: Double?, now: Date) -> Date {
         guard let speed, speed >= Thresholds.probeMovingSpeedMps else { return deadline }
-        let extended = max(deadline, now.addingTimeInterval(Thresholds.probeSeconds))
-        return min(extended, startedAt.addingTimeInterval(Thresholds.probeMaxSeconds))
+        return extendedDeadline(deadline, startedAt: startedAt, by: Thresholds.probeSeconds, now: now)
+    }
+
+    /// At least `seconds` more from `now`, never past `probeMaxSeconds` from the start, whatever asks for it: a fix that
+    /// moves, a wake-up, a scene.
+    static func extendedDeadline(_ deadline: Date, startedAt: Date, by seconds: Double, now: Date) -> Date {
+        min(max(deadline, now.addingTimeInterval(seconds)), startedAt.addingTimeInterval(Thresholds.probeMaxSeconds))
     }
 
     /// A stationary update ends a probe only when it had its time and nothing moved; one the user started runs to its
@@ -67,6 +72,16 @@ enum LocationRules {
         candidates.compactMap { $0 }
             .filter { now.timeIntervalSince($0.timestamp) <= Thresholds.fenceFixMaxAgeSeconds }
             .max { $0.timestamp < $1.timestamp }?.coordinate
+    }
+
+    /// Where the cached position of a start arms the fence; nil leaves it as it is. `newest` is the newest fix known, the
+    /// cached one included. A missing fence is armed whatever the state and the age: any fence beats none. One that
+    /// exists is replaced only while idle, only when spent or left behind, and only at a recent position.
+    static func initialFence(newest: Fix, present: Bool, spent: Bool, center: Coordinate?, idle: Bool, now: Date) -> Coordinate? {
+        guard present else { return newest.coordinate }
+        guard idle, let here = fencePosition([newest], now: now) else { return nil }
+        let leftBehind = center.map { Geo.distance($0, here) > Thresholds.fenceRadiusM } ?? true
+        return spent || leftBehind ? here : nil
     }
 
     /// No update for `streamStaleSeconds`, counted from the stream's start when none came at all.

@@ -122,6 +122,43 @@ final class LocationCoordinatorTests: XCTestCase {
         await c.stopDrive()
     }
 
+    /// CarPlay connects with the phone locked in a pocket: the app is in the background and the probe starts all the same.
+    func testCarPlayConnectingProbesWithTheAppInTheBackground() async {
+        let c = coordinator(foreground: false)
+        await c.startForegroundDriveIfWanted()
+        let phone = await c.state
+        XCTAssertEqual(phone, .idle, "only the car's scene may start from the background")
+        await c.startForegroundDriveIfWanted(carPlay: true)
+        let car = await c.state
+        XCTAssertEqual(car, .probing)
+        await eventually("the stream opens") { await stream.starts == 1 }
+        await c.stopDrive()
+    }
+
+    /// Under While Using iOS delivers nothing to a start made in the background: that drive would hear no fix.
+    func testCarPlayInTheBackgroundStartsNothingUnderWhileUsing() async {
+        let c = coordinator(.whenInUse, foreground: false)
+        await c.startForegroundDriveIfWanted(carPlay: true)
+        let state = await c.state
+        XCTAssertEqual(state, .idle)
+    }
+
+    /// Fast fixes with a slow one between each are GPS noise, not a drive.
+    func testAProbeNeedsItsFastFixesInARow() async {
+        let c = coordinator()
+        await c.startForegroundDriveIfWanted()
+        await eventually("the stream opens") { await stream.starts == 1 }
+        let t0 = Date()
+        for (i, speed) in [7, 0.5, 7, 0.5, 7].enumerated() { await stream.send(fix(t0.addingTimeInterval(Double(i)), speed: speed)) }
+        try? await Task.sleep(for: .milliseconds(150))
+        let probing = await c.state
+        XCTAssertEqual(probing, .probing)
+        // The last one above was fast: two more make three in a row, which also proves the five were read.
+        for i in 5..<7 { await stream.send(fix(t0.addingTimeInterval(Double(i)), speed: 7)) }
+        await eventually("driving") { await c.state == .driving }
+        await c.stopDrive()
+    }
+
     func testSittingStillDoesNotEndAProbeTheUserStarted() async {
         let c = coordinator()
         await c.startForegroundDriveIfWanted()
@@ -211,6 +248,22 @@ final class LocationCoordinatorTests: XCTestCase {
         XCTAssertEqual(LocationRules.fencePosition([fix(now.addingTimeInterval(-60), speed: 0), newer], now: now), newer.coordinate)
     }
 
+    func testTheInitialPositionReplacesAFenceOnlyWhenRecent() {
+        let now = Date()
+        let old = fix(now.addingTimeInterval(-Thresholds.fenceFixMaxAgeSeconds - 1), metres: 5000, speed: 0)
+        let recent = fix(now.addingTimeInterval(-5), metres: 5000, speed: 0)
+        func fence(_ fix: Fix, present: Bool = true, spent: Bool = false, center: Coordinate? = nil, idle: Bool = true) -> Coordinate? {
+            LocationRules.initialFence(newest: fix, present: present, spent: spent, center: center ?? origin, idle: idle, now: now)
+        }
+        XCTAssertNil(fence(old, spent: true), "a spent fence is not replaced at an old position")
+        XCTAssertNil(fence(old), "nor one left behind")
+        XCTAssertEqual(fence(recent, spent: true, center: recent.coordinate), recent.coordinate)
+        XCTAssertEqual(fence(recent), recent.coordinate, "left behind")
+        XCTAssertNil(fence(recent, center: recent.coordinate), "in place and unspent")
+        XCTAssertNil(fence(recent, spent: true, idle: false), "the end of the probe moves it")
+        XCTAssertEqual(fence(old, present: false, idle: false), old.coordinate, "any fence beats none")
+    }
+
     // MARK: Walking
 
     func testWalkingToTheCarDoesNotEndADriveThatPauses() async {
@@ -294,5 +347,22 @@ final class LocationCoordinatorTests: XCTestCase {
         XCTAssertGreaterThan(LocationRules.probeDeadline(deadline, startedAt: start, speed: 4, now: now), deadline)
         let max = start.addingTimeInterval(Thresholds.probeMaxSeconds)
         XCTAssertEqual(LocationRules.probeDeadline(max, startedAt: start, speed: 4, now: max.addingTimeInterval(-1)), max)
+    }
+
+    /// Wake-ups and scenes ask for more time through the same rule: none of them passes the limit.
+    func testAWakeUpNeverExtendsAProbePastItsLimit() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let max = start.addingTimeInterval(Thresholds.probeMaxSeconds)
+        var deadline = start.addingTimeInterval(Thresholds.probeSeconds)
+        for second in stride(from: 50.0, to: Thresholds.probeMaxSeconds, by: 50) {
+            let now = start.addingTimeInterval(second)
+            let next = LocationRules.extendedDeadline(deadline, startedAt: start, by: Thresholds.probeSeconds, now: now)
+            XCTAssertGreaterThanOrEqual(next, deadline)
+            XCTAssertLessThanOrEqual(next, max)
+            deadline = next
+        }
+        XCTAssertEqual(deadline, max)
+        let late = start.addingTimeInterval(Thresholds.probeMaxSeconds - 10)
+        XCTAssertEqual(LocationRules.extendedDeadline(late, startedAt: start, by: Thresholds.probeForegroundSeconds, now: late), max)
     }
 }

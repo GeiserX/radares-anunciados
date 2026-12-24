@@ -94,6 +94,8 @@ object WakeUps {
         prefs(context).edit {
             putLong(KEY_FENCE_LAT, java.lang.Double.doubleToRawLongBits(at.latitude))
             putLong(KEY_FENCE_LON, java.lang.Double.doubleToRawLongBits(at.longitude))
+            // The earlier fence is replaced: nothing is registered until Play Services answers.
+            remove(KEY_FENCE_RESULT)
         }
         if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION) || !granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
             record(context, KEY_FENCE_RESULT, KEY_FENCE_AT, "permission denied")
@@ -121,6 +123,11 @@ object WakeUps {
         }
     }
 
+    /** Where a fence is registered now; null when the last registration failed or has no answer yet. */
+    fun armedFence(context: Context): Coordinate? =
+        if (prefs(context).getString(KEY_FENCE_RESULT, null) == OK) parkedPosition(context) else null
+
+    /** Where the phone last parked, whether or not its fence could be registered. */
     fun parkedPosition(context: Context): Coordinate? {
         val p = prefs(context)
         if (!p.contains(KEY_FENCE_LAT)) return null

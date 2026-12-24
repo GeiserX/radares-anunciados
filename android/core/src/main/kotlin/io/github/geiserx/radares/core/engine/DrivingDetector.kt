@@ -27,7 +27,8 @@ class DrivingDetector(phase: Phase = Phase.Idle) {
     private val speeds = SpeedEstimator()
 
     fun ingest(fix: Fix): DriveSignal {
-        val speed = speeds.speed(fix) ?: 0.0
+        val known = speeds.speed(fix)
+        val speed = known ?: 0.0
         // The platform's "still" is minutes late: a fix that moves is never stationary.
         val stationary = fix.isStationary && speed < Thresholds.stationaryMaxSpeedMps
         when (val p = phase) {
@@ -36,7 +37,11 @@ class DrivingDetector(phase: Phase = Phase.Idle) {
                     fastFixes = 0
                     return DriveSignal.NONE
                 }
-                if (!(speed >= Thresholds.driveSpeedMps)) return DriveSignal.NONE
+                if (!(speed >= Thresholds.driveSpeedMps)) {
+                    // In a row: a slow fix starts the count again. One with no speed at all says nothing either way.
+                    if (known != null) fastFixes = 0
+                    return DriveSignal.NONE
+                }
                 fastFixes += 1
                 if (fastFixes < Thresholds.driveFixes) return DriveSignal.NONE
                 phase = Phase.Driving

@@ -52,14 +52,28 @@ final class AlertDispatcherVoiceTests: XCTestCase {
             var voiceFailed: Bool
         }
 
+        /// Every post asked for, and what is on the screen: an id lands there when its post finishes.
         var posts: [Post] = []
+        var delivered: Set<String> = []
+        /// The post after a failed voice stays on its way until `release`.
+        var holdsFallback = false
+        private var held: CheckedContinuation<Void, Never>?
 
         func post(_ phrase: Phrase, id: String, silent: Bool, voiceEnabled: Bool, voiceFailed: Bool) async -> (any Error)? {
             posts.append(Post(id: id, silent: silent, voiceFailed: voiceFailed))
+            if voiceFailed, holdsFallback { await withCheckedContinuation { held = $0 } }
+            delivered.insert(id)
             return nil
         }
 
-        func removeRadarNotifications(except keep: String?, radarID: String?) async {}
+        func release() {
+            held?.resume()
+            held = nil
+        }
+
+        func removeRadarNotifications(except keep: String?, radarID: String?) async {
+            delivered = delivered.filter { id in id == keep || !(radarID.map { id.hasPrefix("\($0)#") } ?? true) }
+        }
     }
 
     private func event(_ kind: AlertEvent.Kind, id: String = "a2") -> AlertEvent {
@@ -135,7 +149,34 @@ final class AlertDispatcherVoiceTests: XCTestCase {
         let dispatcher = AlertDispatcher(speech: voice, notifier: notifications, voiceDeadline: .milliseconds(200))
         await dispatcher.handle(event(.warn(.full)))
         await dispatcher.handle(event(.passed))
-        try? await Task.sleep(for: .milliseconds(500))
+        // The voice runs its jobs in order: the drive end gets there only after the timed-out warning and its fallback.
+        await dispatcher.handle(event(.driveEnded))
+        await eventually("the timed-out voice step is over") { voice.ended == 1 }
+        XCTAssertEqual(voice.sentences, 1, "the warning did reach the voice")
         XCTAssertEqual(notifications.posts.count, 1)
+        XCTAssertEqual(notifications.delivered, [])
+    }
+
+    /// The fallback is already on its way to iOS when the radar is passed: the removal waits for it and wins.
+    func testAPassDuringTheFallbackPostStillRemovesTheNotification() async {
+        let (voice, notifications) = (FakeVoice(.fails), FakeNotifications())
+        notifications.holdsFallback = true
+        let dispatcher = AlertDispatcher(speech: voice, notifier: notifications)
+        await dispatcher.handle(event(.warn(.full)))
+        await eventually("the fallback is on its way") { notifications.posts.count == 2 }
+        var handled = false
+        let pass = Task {
+            await dispatcher.handle(event(.passed))
+            handled = true
+        }
+        // Room for the pass to run ahead of the post, which is what it must not do.
+        for _ in 0..<20 { await Task.yield() }
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(handled, "the removal waits for the post")
+        notifications.release()
+        await pass.value
+        await dispatcher.handle(event(.driveEnded))
+        await eventually("the voice queue is empty") { voice.ended == 1 }
+        XCTAssertEqual(notifications.delivered, [])
     }
 }

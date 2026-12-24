@@ -31,14 +31,15 @@ public struct SpeedEstimator: Sendable {
         return Self.derived(for: fix, from: earlier)
     }
 
-    /// The displacement from the most recent of `earlier` far enough behind to stand out of the GPS error of both fixes.
+    /// The displacement from the most recent of `earlier` far enough behind to stand out of the GPS error of both fixes
+    /// together: a parked phone whose position jumps from one edge of its accuracy circle to the other has not moved.
     /// The most recent one, so the figure falls as soon as the car stops. No fix that far behind for
     /// `derivedStillSeconds` means standing still, unless the positions are too coarse to say even that.
     static func derived(for fix: Fix, from earlier: [Fix]) -> Double? {
         func seconds(_ other: Fix) -> Double { fix.timestamp.timeIntervalSince(other.timestamp) }
         if let baseline = earlier.last(where: { other in
             seconds(other) > 0 && Geo.distance(other.coordinate, fix.coordinate)
-                >= max(Thresholds.courseFallbackMinM, fix.horizontalAccuracy, other.horizontalAccuracy)
+                >= max(Thresholds.courseFallbackMinM, fix.horizontalAccuracy + other.horizontalAccuracy)
         }) {
             let speed = Geo.distance(baseline.coordinate, fix.coordinate) / seconds(baseline)
             return speed <= Thresholds.derivedSpeedMaxMps ? speed : nil

@@ -210,7 +210,8 @@ public final class CurrentFeed: Sendable {
     private let state = Mutex(State())
     private static let logger = Logger(subsystem: "io.github.geiserx.radares", category: "feed")
 
-    private init() {}
+    /// The app uses `shared`; a test makes its own.
+    init() {}
 
     public var current: Snapshot { state.withLock { $0.current } }
 
@@ -311,6 +312,38 @@ public final class CurrentFeed: Sendable {
         return url.flatMap { try? Data(contentsOf: $0) }
     }
 
+    /// Installs what a load found, unless a download that finished first already installed a newer store. `writeMeta` runs
+    /// under the same lock: a download installs its store before it writes its own meta, so its meta always lands last.
+    func installLoaded(_ store: RadarStore, provisional: Bool, writeMeta: () -> Void) -> Bool {
+        state.withLock { state in
+            guard state.current.store == nil || state.provisional else { return false }
+            state.provisional = provisional
+            state.current.store = store
+            state.current.generation += 1
+            writeMeta()
+            return true
+        }
+    }
+
+    /// The meta to store after a load from `source`; nil when the stored one still describes the feed. After a copy of
+    /// the snapshot or a broken file there is no ETag, so the next download gets a body and replaces the file. The age is
+    /// the snapshot's only when the snapshot is what was loaded: nobody knows how old a backup is, and without an age
+    /// every trigger refreshes.
+    static func metaAfterLoad(
+        _ stored: FeedMeta, source: Source, store: RadarStore, copied: Bool, fileBroken: Bool, snapshotDate: Date?
+    ) -> FeedMeta? {
+        guard copied || fileBroken || (stored.featureCount == 0 && source == .file) else { return nil }
+        var meta = stored
+        if copied || fileBroken {
+            let isSnapshot = source == .bundle || (copied && source == .file)
+            meta = FeedMeta(fetchedAt: isSnapshot ? snapshotDate : nil)
+            if fileBroken { (meta.lastError, meta.consecutiveFailures) = (stored.lastError, stored.consecutiveFailures) }
+        }
+        meta.featureCount = store.count
+        meta.countsByKind = store.countsByKind
+        return meta
+    }
+
     /// The feed file, else its backup, else the bundled snapshot: old radars warn, no radars do not.
     private static func load() {
         let files = FileStore.shared
@@ -328,28 +361,14 @@ public final class CurrentFeed: Sendable {
         }
         // The file is broken (it has an error), or only out of reach for now.
         let fileBroken = errors[.file] != nil
-        // A download that finished first already installed a newer store and wrote its meta; keep both.
-        let installed = shared.state.withLock { state in
-            guard state.current.store == nil || state.provisional else { return false }
-            state.provisional = found.source != .file && !fileBroken
-            state.current.store = found.store
-            state.current.generation += 1
-            return true
+        let installed = shared.installLoaded(found.store, provisional: found.source != .file && !fileBroken) {
+            let meta = metaAfterLoad(
+                files.readMeta(), source: found.source, store: found.store,
+                copied: copied, fileBroken: fileBroken, snapshotDate: files.snapshotDate
+            )
+            if let meta { files.writeMeta(meta) }
         }
         guard installed else { return }
-        var meta = files.readMeta()
-        if copied || fileBroken {
-            // The age is the snapshot's (for a backup, a lower bound), and no ETag, so the next download gets a body
-            // and replaces the file.
-            let failures = (meta.lastError, meta.consecutiveFailures)
-            meta = FeedMeta(fetchedAt: files.snapshotDate)
-            if fileBroken { (meta.lastError, meta.consecutiveFailures) = failures }
-        }
-        if copied || fileBroken || (meta.featureCount == 0 && found.source == .file) {
-            meta.featureCount = found.store.count
-            meta.countsByKind = found.store.countsByKind
-            files.writeMeta(meta)
-        }
         logger.info("feed loaded from \(String(describing: found.source), privacy: .public), \(found.store.count) radars")
     }
 }

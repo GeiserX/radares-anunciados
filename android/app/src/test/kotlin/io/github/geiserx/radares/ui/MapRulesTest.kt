@@ -13,6 +13,12 @@ import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
 import io.github.geiserx.radares.drive.LocationAccess
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -84,6 +90,19 @@ class MapRulesTest {
             ),
         )
         assertEquals(listOf("in", "note", "across"), visibleRadars(store, box, now).map { it.id })
+    }
+
+    /** The map lies still over an announcement for tomorrow: midnight in Madrid (23:00 UTC) draws it, midnight UTC does not. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun aNewDayInMadridDrawsTheAnnouncementThatStartsWithIt() = runTest {
+        val opened = Instant.parse("2026-12-24T22:30:00Z")
+        val clock = { opened.plusMillis(currentTime) }
+        val store = RadarStore(
+            listOf(radar("tomorrow", 41.0, kind = Kind.MOBILE_ANNOUNCED).copy(validFrom = Instant.parse("2026-12-24T23:00:00Z"), validTo = Instant.parse("2026-12-24T23:00:00Z"))),
+        )
+        val drawn = madridDays(clock).map { currentTime / 60_000 to visibleRadars(store, box, clock()).map { r -> r.id } }.take(3).toList()
+        assertEquals(listOf(0L to emptyList(), 30L to listOf("tomorrow"), (30L + 24 * 60) to emptyList<String>()), drawn)
     }
 
     @Test

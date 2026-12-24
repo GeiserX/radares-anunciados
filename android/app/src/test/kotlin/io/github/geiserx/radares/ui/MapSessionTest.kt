@@ -20,6 +20,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.overlay.FolderOverlay
 import org.osmdroid.views.overlay.Marker
 import org.robolectric.RobolectricTestRunner
@@ -86,6 +87,17 @@ class MapSessionTest {
         assertTrue("the second position glides", session.map.isAnimating)
         session.map.overlayManager.onScroll(null, null, 5f, 5f, session.map)
         assertFalse(session.map.isAnimating)
+    }
+
+    @Test
+    fun anExpiredPositionLeavesTheMapWhereItIs() {
+        val session = session()
+        session.showPosition(fix(zaragoza))
+        session.showPosition(null)
+        assertLooksAt(zaragoza, session)
+        session.map.controller.setCenter(GeoPoint(41.70, -0.80))
+        session.recentre()
+        assertFalse("there is no position to glide to", session.map.isAnimating)
     }
 
     @Test
