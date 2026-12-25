@@ -12,6 +12,16 @@
 
 Radares Anunciados is an iPhone app that warns a driver before the speed radars announced in Spain: the DGT's fixed and section radars, its mobile-radar stretches, the weekly lists of local police and OpenStreetMap. It speaks the warning through the car's audio and posts it as a Time Sensitive notification, with the phone locked in a pocket and the app not opened that day.
 
+## Android testers wanted
+
+**We need your help.** If you find Radares Anunciados useful, please join the Google Play test. Google only lets us publish the app after 12 people have been in the test for 14 days in a row.
+
+1. Join the [testers group](https://groups.google.com/g/geiserx-android-testers) with the Google account you use in the Play Store.
+2. Open the [test page](https://play.google.com/apps/testing/io.github.geiserx.radares) with the same account and tap **Become a tester**.
+3. Tap **download it on Google Play**, install the app, and keep it installed until the test ends.
+
+More details and help: [issue #54](https://github.com/GeiserX/radares-anunciados/issues/54).
+
 ## Features
 
 - Spoken warning once per radar, at a distance that grows with speed (347 m at 50 km/h, 833 m at 120 km/h).
