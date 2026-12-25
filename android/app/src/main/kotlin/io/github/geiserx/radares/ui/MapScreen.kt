@@ -69,7 +69,6 @@ import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
-import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.phrasing.Phrasing
 import io.github.geiserx.radares.drive.LocationAccess
 import io.github.geiserx.radares.drive.WakeUps
@@ -148,7 +147,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     /** Before the first position the map shows an old place or all of Spain; the first one jumps, the rest glide. */
     private var centred = false
 
-    private class Drawn(val radar: Radar, val marker: Marker, val line: Polyline?)
+    private class Drawn(val item: MapItem, val marker: Marker, val line: Polyline?)
 
     init {
         Configuration.getInstance().apply {
@@ -225,11 +224,11 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     }
 
     /** Only what changed is added or removed, so an open bubble stays open while the map moves. */
-    fun showRadars(radars: List<Radar>, locale: Locale) {
-        val wanted = radars.associateBy { it.id }
+    fun showRadars(items: List<MapItem>, locale: Locale) {
+        val wanted = items.associateBy { it.radar.id }
         shown.entries.removeAll { (id, drawn) ->
             // Equal data after a feed refresh keeps its marker; changed data draws a new one.
-            (wanted[id] != drawn.radar).also { gone ->
+            (wanted[id] != drawn.item).also { gone ->
                 if (gone) {
                     if (drawn.marker.isInfoWindowShown) drawn.marker.closeInfoWindow()
                     markers.remove(drawn.marker)
@@ -237,11 +236,12 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
                 }
             }
         }
-        for ((id, radar) in wanted) shown.getOrPut(id) { draw(radar, locale) }
+        for ((id, item) in wanted) shown.getOrPut(id) { draw(item, locale) }
         map.invalidate()
     }
 
-    private fun draw(radar: Radar, locale: Locale): Drawn {
+    private fun draw(item: MapItem, locale: Locale): Drawn {
+        val radar = item.radar
         val marker = Marker(map).apply {
             position = radar.start.point()
             title = Phrasing.kindTitle(radar, locale)
@@ -256,17 +256,19 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
                 true
             }
         }
-        val line = radar.end?.let { end ->
+        val line = item.line?.let { points ->
             Polyline().apply {
-                setPoints(listOf(radar.start.point(), end.point()))
+                setPoints(points.map { it.point() })
                 outlinePaint.color = markerStyle(radar.kind).first
+                // An announced street is a hint under its marker, not a stretch.
+                if (item.isStreet) outlinePaint.alpha = 115
                 outlinePaint.strokeWidth = 4 * map.resources.displayMetrics.density
                 outlinePaint.strokeCap = Paint.Cap.ROUND
             }
         }
         markers.add(marker)
         line?.let(lines::add)
-        return Drawn(radar, marker, line)
+        return Drawn(item, marker, line)
     }
 
     fun close() = map.onDetach()
@@ -371,7 +373,7 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
     LaunchedEffect(session, locale, lifecycle) {
         combine(session.viewport, graph.feed.store, madridDays().flowWithLifecycle(lifecycle)) { box, radars, _ -> box to radars }.conflate().collect { (box, radars) ->
             if (box == null || radars == null) return@collect
-            val visible = withContext(Dispatchers.Default) { visibleRadars(radars, box, Instant.now()) }
+            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, Instant.now()) }
             session.showRadars(visible, locale)
             delay(250)
         }

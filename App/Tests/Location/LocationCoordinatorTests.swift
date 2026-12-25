@@ -159,15 +159,74 @@ final class LocationCoordinatorTests: XCTestCase {
         await c.stopDrive()
     }
 
-    func testSittingStillDoesNotEndAProbeTheUserStarted() async {
+    /// Opened at home: the first fixes do not count, then a handful of still ones end the probe.
+    func testSittingStillEndsTheProbeOfAnOpenedAppAfterItsSettleTime() async {
+        let c = coordinator()
+        await c.startForegroundDriveIfWanted()
+        await eventually("the stream opens") { await stream.starts == 1 }
+        for _ in 0..<10 { await stream.send(fix(Date(), speed: 0)) }
+        try? await Task.sleep(for: .milliseconds(100))
+        let early = await c.state
+        XCTAssertEqual(early, .probing, "the first fixes may be cached")
+        try? await Task.sleep(for: .seconds(Thresholds.probeSettleSeconds))
+        for _ in 0..<Thresholds.probeStillFixes { await stream.send(fix(Date(), speed: 0)) }
+        await eventually("idle") { await c.state == .idle }
+    }
+
+    /// The platform says "stationary" once and goes quiet: the probe ends all the same, without another fix.
+    func testOneStationaryUpdateEndsTheProbeOfAnOpenedApp() async {
         let c = coordinator()
         await c.startForegroundDriveIfWanted()
         await eventually("the stream opens") { await stream.starts == 1 }
         await stream.send(fix(Date(), speed: 0, stationary: true))
-        try? await Task.sleep(for: .milliseconds(100))
-        let state = await c.state
-        XCTAssertEqual(state, .probing)
-        await c.stopDrive()
+        try? await Task.sleep(for: .seconds(Thresholds.probeStationarySeconds - 2))
+        let waiting = await c.state
+        XCTAssertEqual(waiting, .probing)
+        await eventually("idle") { await c.state == .idle }
+    }
+
+    /// CarPlay is connected or a wake-up came: the phone is about to leave, and standing still ends nothing.
+    func testSittingStillDoesNotEndAProbeOfTheCarOrOfAWakeUp() async {
+        for source in ["car", "wake", "carJoins"] {
+            let opened = await stream.starts
+            let c = coordinator()
+            await c.startForegroundDriveIfWanted(carPlay: source == "car")
+            await eventually("the stream opens") { await stream.starts == opened + 1 }
+            if source == "wake" { await c.wake(source: .slc, flags: [], at: Date()) }
+            if source == "carJoins" { await c.startForegroundDriveIfWanted(carPlay: true) }
+            try? await Task.sleep(for: .seconds(Thresholds.probeSettleSeconds + 0.1))
+            for _ in 0..<(Thresholds.probeStillFixes * 2) { await stream.send(fix(Date(), speed: 0)) }
+            try? await Task.sleep(for: .milliseconds(150))
+            let state = await c.state
+            XCTAssertEqual(state, .probing, source)
+            await c.stopDrive()
+        }
+    }
+
+    func testStillFixesAreCountedInARowAfterTheSettleTime() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let settled = start.addingTimeInterval(Thresholds.probeSettleSeconds)
+        func count(_ from: Int, _ fix: Fix, now: Date) -> Int { LocationRules.stillFixes(from, after: fix, startedAt: start, now: now) }
+        XCTAssertEqual(count(0, fix(start, speed: 0), now: settled.addingTimeInterval(-0.1)), 0)
+        XCTAssertEqual(count(2, fix(settled, speed: 0.4), now: settled), 3)
+        XCTAssertEqual(count(4, fix(settled, speed: Thresholds.stationaryMaxSpeedMps), now: settled), 0, "a moving one starts again")
+        XCTAssertEqual(count(4, fix(settled, speed: nil), now: settled), 4, "no speed says nothing")
+        XCTAssertEqual(count(4, fix(settled, speed: nil, stationary: true), now: settled), 5)
+        XCTAssertEqual(count(4, fix(settled, speed: 9, stationary: true), now: settled), 0, "the speed wins over the mark")
+    }
+
+    func testOnlyAnOpenedAppThatNeverMovedEndsItsProbeEarly() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let now = start.addingTimeInterval(5)
+        func end(opened: Bool = true, moved: Bool = false, woken: Bool = false, stationary: Bool = false, still: Int = Thresholds.probeStillFixes) -> Date? {
+            LocationRules.stillDeadline(opened: opened, moved: moved, woken: woken, stationary: stationary, stillFixes: still, startedAt: start, now: now)
+        }
+        XCTAssertEqual(end(), now)
+        XCTAssertNil(end(still: Thresholds.probeStillFixes - 1))
+        XCTAssertEqual(end(stationary: true, still: 1), start.addingTimeInterval(Thresholds.probeStationarySeconds))
+        XCTAssertNil(end(opened: false, stationary: true))
+        XCTAssertNil(end(moved: true, stationary: true), "a red light")
+        XCTAssertNil(end(woken: true, stationary: true))
     }
 
     func testUnderWhileUsingTheSceneStartsTheDrive() async {

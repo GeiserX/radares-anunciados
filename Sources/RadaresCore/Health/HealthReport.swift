@@ -165,6 +165,11 @@ private func fenceRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
     if !hit.isEmpty {
         return HealthItem(status: .fail, title: t, detail: l("La valla falló: \(hit.joined(separator: ", "))", "The fence failed: \(hit.joined(separator: ", "))"), action: .openSettings)
     }
+    let permitted = i.locationAuthorization == .always || i.locationAuthorization == .whenInUse
+    if !i.parkedFenceIdentifierPresent, i.parkedFenceAwaitingFix, permitted, i.slcStarted {
+        // A fresh install: armed, and the first position places the fence.
+        return HealthItem(status: .ok, title: t, detail: l("Lista, esperando la primera posición", "Ready, awaiting the first position"))
+    }
     if !i.parkedFenceIdentifierPresent {
         return HealthItem(status: .warn, title: t, detail: l("Valla no registrada tras el último arranque", "Fence not registered after the last launch"))
     }
@@ -225,6 +230,11 @@ private func refreshRow(_ i: HealthInputs, _ l: HealthText) -> HealthItem {
         return HealthItem(status: .warn, title: t, detail: l("Modo de bajo consumo: no se actualiza en segundo plano", "Low Power Mode: no background refresh"))
     }
     let age = days(i.lastBgTaskRan, i.now)
+    // iOS decides when the first run comes, often after days. With a request pending and data that recent nothing is wrong.
+    if age == nil, i.pendingRefreshRequests > 0,
+       let feedAge = days([i.feedFetchedAt, i.feedCheckedAt].compactMap { $0 }.max(), i.now), feedAge <= Thresholds.bgRefreshSilentDays {
+        return HealthItem(status: .ok, title: t, detail: l("Programada, esperando la primera ejecución", "Scheduled, awaiting the first run"))
+    }
     if age == nil || age! > Thresholds.bgRefreshSilentDays {
         let silent = Int(Thresholds.bgRefreshSilentDays)
         return HealthItem(status: .warn, title: t, detail: l("Sin ejecución en \(silent) días (\(i.pendingRefreshRequests) pendientes)", "No run in \(silent) days (\(i.pendingRefreshRequests) pending)"))

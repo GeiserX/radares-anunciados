@@ -89,5 +89,8 @@ object Thresholds {
     const val healthNoticeHours: Double = 24.0
     const val alertHistoryHours: Double = 24.0
     const val mapRadiusM: Double = 5000.0
+
+    /** Points of one announced street, on the map only: closer than this to the next one, one marker. */
+    const val announcedStreetLinkM: Double = 1200.0
     const val spatialIndexRevisitFeatures: Int = 50_000
 }

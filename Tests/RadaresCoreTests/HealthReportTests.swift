@@ -170,6 +170,41 @@ final class HealthReportTests: XCTestCase {
         XCTAssertEqual(row(HealthTitles.fence, i).status, .ok, "other flags are logged, not red")
     }
 
+    /// Everything granted on day 0, nothing has had the time to happen yet: no row asks for a review.
+    func testAFreshInstallWithEverythingGrantedIsGreen() {
+        var i = healthy()
+        i.backgroundLaunches = 0
+        i.drives = 0
+        i.lastSlcDelivery = nil
+        i.lastDriveEnded = nil
+        i.lastBgTaskRan = nil
+        i.lastDriveMaxGapSeconds = nil
+        i.carPlaySetting = .notSupported
+        i.carPlayConnected = false
+        i.parkedFenceIdentifierPresent = false
+        i.parkedFenceAwaitingFix = true
+        XCTAssertEqual(healthReport(i).filter { $0.status != .ok }.map(\.title), [])
+        XCTAssertEqual(overallStatus(healthReport(i)), .ok)
+    }
+
+    /// Before the first position there is nowhere to put the fence; after it, or with nothing armed, a missing one shows.
+    func testAMissingFenceIsFineOnlyWhileAwaitingTheFirstPosition() {
+        var i = healthy()
+        i.parkedFenceIdentifierPresent = false
+        i.parkedFenceAwaitingFix = true
+        XCTAssertEqual(row(HealthTitles.fence, i).status, .ok)
+        XCTAssertEqual(row(HealthTitles.fence, i, locale: Fixtures.en).detail, "Ready, awaiting the first position")
+        i.slcStarted = false
+        XCTAssertEqual(row(HealthTitles.fence, i).status, .warn)
+        i.slcStarted = true
+        i.locationAuthorization = .denied
+        XCTAssertEqual(row(HealthTitles.fence, i).status, .warn)
+        i = healthy()
+        i.parkedFenceAwaitingFix = true
+        i.parkedFenceFlags = ["conditionLimitExceeded"]
+        XCTAssertEqual(row(HealthTitles.fence, i).status, .fail)
+    }
+
     func testSignificantChange() {
         var i = healthy()
         XCTAssertEqual(row(HealthTitles.slc, i).status, .ok)
@@ -220,8 +255,31 @@ final class HealthReportTests: XCTestCase {
         i = healthy()
         i.lastBgTaskRan = t0.addingTimeInterval(-4 * 86_400)
         XCTAssertEqual(row(HealthTitles.refresh, i).status, .warn)
+    }
+
+    /// iOS picks the first run, so a pending request with recent data is not a fault; no request or old data is.
+    func testBackgroundRefreshThatHasNeverRun() {
+        var i = healthy()
         i.lastBgTaskRan = nil
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .ok)
+        XCTAssertEqual(row(HealthTitles.refresh, i).detail, "Programada, esperando la primera ejecución")
+        XCTAssertEqual(row(HealthTitles.refresh, i, locale: Fixtures.en).detail, "Scheduled, awaiting the first run")
+        i.pendingRefreshRequests = 0
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .warn, "nothing scheduled")
+        i.pendingRefreshRequests = 1
+        i.feedFetchedAt = t0.addingTimeInterval(-4 * 86_400)
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .warn, "the data is getting old and no run came")
+        i.feedCheckedAt = t0.addingTimeInterval(-3600)
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .ok, "confirmed an hour ago by a 304")
+        i.feedFetchedAt = nil
+        i.feedCheckedAt = nil
         XCTAssertEqual(row(HealthTitles.refresh, i).status, .warn)
+        i = healthy()
+        i.lastBgTaskRan = nil
+        i.lowPowerMode = true
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .warn)
+        i.backgroundRefresh = .denied
+        XCTAssertEqual(row(HealthTitles.refresh, i).status, .fail)
     }
 
     func testNotifications() {

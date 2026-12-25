@@ -52,10 +52,26 @@ enum LocationRules {
         min(max(deadline, now.addingTimeInterval(seconds)), startedAt.addingTimeInterval(Thresholds.probeMaxSeconds))
     }
 
-    /// A stationary update ends a probe only when it had its time and nothing moved; one the user started runs to its
-    /// deadline, because sitting still before leaving is what a driver does.
+    /// A stationary update ends a background probe only when it had its time and nothing moved. One a scene started does
+    /// not end here: CarPlay's runs to its deadline, the opened app's follows `stillDeadline`.
     static func stationaryEndsProbe(foreground: Bool, moved: Bool, startedAt: Date, now: Date) -> Bool {
         !foreground && !moved && now.timeIntervalSince(startedAt) >= Thresholds.probeStationaryGraceSeconds
+    }
+
+    /// The still fixes in a row of a probe, after `fix`. Those before `probeSettleSeconds` do not count, a moving one
+    /// starts the count again, and one with no speed at all says nothing either way.
+    static func stillFixes(_ count: Int, after fix: Fix, startedAt: Date, now: Date) -> Int {
+        guard now.timeIntervalSince(startedAt) >= Thresholds.probeSettleSeconds else { return 0 }
+        if let speed = fix.speed { return speed < Thresholds.stationaryMaxSpeedMps ? count + 1 : 0 }
+        return fix.isStationary ? count + 1 : count
+    }
+
+    /// When a probe the user started by opening the app ends because the phone is clearly still; nil leaves its deadline
+    /// alone. Never once something moved (a red light is not the end) or a wake-up joined it.
+    static func stillDeadline(opened: Bool, moved: Bool, woken: Bool, stationary: Bool, stillFixes: Int, startedAt: Date, now: Date) -> Date? {
+        guard opened, !moved, !woken else { return nil }
+        if stillFixes >= Thresholds.probeStillFixes { return now }
+        return stationary ? max(now, startedAt.addingTimeInterval(Thresholds.probeStationarySeconds)) : nil
     }
 
     /// The driver left the car: walking is the latest activity and began after the car came to rest. Walking to the car

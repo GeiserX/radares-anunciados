@@ -49,6 +49,8 @@ class MapSessionTest {
     private fun radar(id: String, kind: Kind = Kind.FIXED, end: Coordinate? = null) =
         Radar(id = id, kind = kind, role = Role.POINT, start = zaragoza, end = end, name = id, source = "dgt", attribution = "DGT")
 
+    private fun item(id: String) = MapItem(radar(id))
+
     private fun markers(session: MapSession) =
         session.map.overlays.filterIsInstance<FolderOverlay>().flatMap { it.items }.filterIsInstance<Marker>()
 
@@ -111,10 +113,10 @@ class MapSessionTest {
     @Test
     fun aRefreshKeepsTheMarkersThatStay() {
         val session = session()
-        session.showRadars(listOf(radar("a"), radar("b", Kind.STRETCH, end = Coordinate(41.7, -0.9))), es)
+        session.showRadars(listOf(item("a"), MapItem(radar("b", Kind.STRETCH, end = Coordinate(41.7, -0.9)), listOf(zaragoza, Coordinate(41.7, -0.9)))), es)
         val a = markers(session).first()
         assertEquals("two markers and one line", 3, session.map.overlays.filterIsInstance<FolderOverlay>().sumOf { it.items.size })
-        session.showRadars(listOf(radar("a"), radar("c")), es)
+        session.showRadars(listOf(item("a"), item("c")), es)
         assertEquals(2, markers(session).size)
         assertSame(a, markers(session).first())
         assertEquals("the line went with its marker", 2, session.map.overlays.filterIsInstance<FolderOverlay>().sumOf { it.items.size })

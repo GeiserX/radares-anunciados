@@ -103,6 +103,8 @@ public struct HealthInputs: Sendable, Codable, Hashable {
     // Valla de aparcamiento
     public var parkedFenceFlags: [String]
     public var parkedFenceIdentifierPresent: Bool
+    /// No position has been seen since the install, so there is nowhere to put the fence yet.
+    public var parkedFenceAwaitingFix: Bool
 
     // Cambio significativo
     public var slcStarted: Bool
@@ -162,6 +164,7 @@ public struct HealthInputs: Sendable, Codable, Hashable {
         lastEventWasWillTerminate: Bool = false,
         parkedFenceFlags: [String] = [],
         parkedFenceIdentifierPresent: Bool = false,
+        parkedFenceAwaitingFix: Bool = false,
         slcStarted: Bool = false,
         lastSlcDelivery: Date? = nil,
         lastDriveEnded: Date? = nil,
@@ -197,6 +200,7 @@ public struct HealthInputs: Sendable, Codable, Hashable {
         self.lastEventWasWillTerminate = lastEventWasWillTerminate
         self.parkedFenceFlags = parkedFenceFlags
         self.parkedFenceIdentifierPresent = parkedFenceIdentifierPresent
+        self.parkedFenceAwaitingFix = parkedFenceAwaitingFix
         self.slcStarted = slcStarted
         self.lastSlcDelivery = lastSlcDelivery
         self.lastDriveEnded = lastDriveEnded

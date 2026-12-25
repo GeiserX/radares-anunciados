@@ -131,16 +131,6 @@
         }
       }
     },
-    "Avisa, con puntos por revisar" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Warning, with points to check"
-          }
-        }
-      }
-    },
     "Aviso enviado" : {
       "localizations" : {
         "en" : {
@@ -631,16 +621,6 @@
         }
       }
     },
-    "Todo listo para avisar" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ready to warn"
-          }
-        }
-      }
-    },
     "Tramo" : {
       "localizations" : {
         "en" : {
@@ -831,52 +811,22 @@
         }
       }
     },
-    "Comprobando el estado…" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking the status…"
-          }
-        }
-      }
-    },
     "Sin avisos ahora" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No warnings now"
+            "value" : "Warnings off"
           }
         }
       }
     },
-    "Sin viaje: vista previa" : {
+    "En viaje · avisos activos" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not driving: preview"
-          }
-        }
-      }
-    },
-    "Comprobando si conduces" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking whether you are driving"
-          }
-        }
-      }
-    },
-    "En viaje: avisos activos" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Driving: warnings active"
+            "value" : "Driving · warnings active"
           }
         }
       }

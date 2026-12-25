@@ -124,7 +124,8 @@ The bundled snapshot is not a second copy in git: the build's `copyFeedSnapshot`
 
 The Mapa tab shows OpenStreetMap raster tiles through osmdroid, inverted to a dark map, with the published radars
 within 5 km of the map centre as markers, and the card of the current drive at the bottom ("Sin radares cerca" when
-nothing is near). The card is for a glance when the app happens to be open; no warning depends on it.
+nothing is near). An announced street published as several points is one marker with a faint line. The card is for a
+glance when the app happens to be open; no warning depends on it.
 
 The OSM tile usage policy is followed: every tile request carries the user agent
 `RadaresAnunciados/<version> (https://github.com/GeiserX/radares-anunciados)`, the map shows

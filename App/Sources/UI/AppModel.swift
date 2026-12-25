@@ -14,7 +14,7 @@ import os
 /// Launch arguments for the simulator scripts (`scripts/sim-drive.sh`): `-StartDriveForTest 1` starts a test drive
 /// from the foreground, `-ProvisionalNotifications 1` takes provisional notification authorization (no prompt; the
 /// Simulator cannot grant notifications any other way) so the Time Sensitive notification can post.
-/// `-InitialTab mapa` (or `ajustes`) opens on that tab, so a script can screenshot every tab without tapping, and
+/// `-InitialTab estado` (or `ajustes`) opens on that tab instead of the map, so a script can screenshot every tab without tapping, and
 /// `-RunSelfTest 1` presses "Probar aviso" once.
 enum LaunchFlags {
     static var initialTab: String? { UserDefaults.standard.string(forKey: "InitialTab") }
@@ -48,9 +48,9 @@ final class AppModel {
     private(set) var driveSnapshot: DriveSnapshot?
     private(set) var driveState: DriveState = .idle
     var showOnboarding = !UserDefaults.standard.bool(forKey: SettingsKey.onboardingDone)
-    var selectedTab = LaunchFlags.initialTab.flatMap(Tab.init(rawValue:)) ?? .estado
+    var selectedTab = LaunchFlags.initialTab.flatMap(Tab.init(rawValue:)) ?? .mapa
 
-    enum Tab: String, Hashable { case estado, mapa, ajustes }
+    enum Tab: String, Hashable { case mapa, estado, ajustes }
 
     /// One retained manager for reading the last known position (map, nearest radar, self-test); it never
     /// starts a location service.
@@ -66,7 +66,7 @@ final class AppModel {
 
     private init() {}
 
-    /// The worst row of Estado, for the strip above the map; nil until the first report is in.
+    /// The worst row of Estado, for its tab's badge and the pill on the map; nil until the first report is in.
     var overall: HealthItem.Status? { overallStatus(report) }
 
     /// The row that says no warning will come (switched off, paused, not armed); nil while the app is armed.
@@ -139,6 +139,7 @@ final class AppModel {
 
     func finishOnboarding() {
         UserDefaults.standard.set(true, forKey: SettingsKey.onboardingDone)
+        selectedTab = .mapa
         showOnboarding = false
     }
 

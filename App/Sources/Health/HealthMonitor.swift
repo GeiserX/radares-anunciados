@@ -41,6 +41,7 @@ public final class HealthMonitor {
         )
         inputs.sessionTaken = location.sessionTaken
         inputs.parkedFenceIdentifierPresent = location.parkedFenceIdentifierPresent
+        inputs.parkedFenceAwaitingFix = location.parkedFenceAwaitingFix
         inputs.parkedFenceFlags = location.parkedFenceFlags
         inputs.slcStarted = location.slcStarted
         inputs.lastSlcDelivery = location.lastSlcDelivery

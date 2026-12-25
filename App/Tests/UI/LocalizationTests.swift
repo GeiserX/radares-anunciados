@@ -20,12 +20,11 @@ final class LocalizationTests: XCTestCase {
             "Activar avisos",
             "Reanudar avisos",
             "Centrar en mi posición",
-            "Comprobando el estado…",
+            "Hay un problema: toca para verlo",
+            "Sin radares cerca",
             "Sin radares por delante",
             "Sin avisos ahora",
-            "Sin viaje: vista previa",
-            "Comprobando si conduces",
-            "En viaje: avisos activos",
+            "En viaje · avisos activos",
             "Viaje en pausa",
         ]
         for key in keys {
