@@ -95,6 +95,16 @@ public enum Thresholds {
     public static let probeMovingSpeedMps: Double = 2
     /// However much it moves, a probe that never reaches a drive ends after this long.
     public static let probeMaxSeconds: Double = 600
+    /// At or above this speed the car is moving, whatever the platform marked; walking pace is about 1.4 m/s.
+    public static let stationaryMaxSpeedMps: Double = 1.5
+    /// A probe the user started by opening the app ends after this many fixes in a row under stationaryMaxSpeedMps: at
+    /// one fix a second the answer comes 5 to 8 s after opening, not minutes later.
+    public static let probeStillFixes: Int = 5
+    /// Fixes this soon after the start of that probe are not counted: the first ones are often cached or cold.
+    public static let probeSettleSeconds: Double = 3
+    /// The platform says "stationary" once and then sends nothing until the phone moves, so the still fixes may never
+    /// come: that probe then ends this long after it started.
+    public static let probeStationarySeconds: Double = 8
     /// A "stationary" update ends a background probe only after this long, and only when nothing moved in between: the
     /// first fixes after a wake-up often say stationary while the car is already leaving.
     public static let probeStationaryGraceSeconds: Double = 20
@@ -220,6 +230,9 @@ public enum Thresholds {
     public static let alertHistoryHours: Double = 24
     /// The in-app map shows the radars within this radius.
     public static let mapRadiusM: Double = 5000
+    /// The feed publishes a long announced street as several points of the same name; points closer than this to the
+    /// next one are one street on the map. Display only: the alerts keep every point.
+    public static let announcedStreetLinkM: Double = 1200
     /// The linear candidate scan is the design up to this many features; above it, revisit a spatial index.
     public static let spatialIndexRevisitFeatures: Int = 50_000
 }

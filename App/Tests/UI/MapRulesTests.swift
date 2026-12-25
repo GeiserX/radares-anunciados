@@ -149,6 +149,104 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(MapRules.status(state: .paused(since: today), warningsOff: false), .paused)
     }
 
+    /// Parked or still finding out, the card is the radar alone; only a drive, its pause or no warnings at all get a line.
+    func testTheCardSaysNothingAboutADriveThatIsNotOn() {
+        XCTAssertEqual(MapRules.status(state: .probing, warningsOff: false), .probing)
+        XCTAssertNil(MapRules.Status.idle.header)
+        XCTAssertNil(MapRules.Status.probing.header)
+        XCTAssertEqual(MapRules.Status.driving.header?.label, "En viaje · avisos activos")
+        XCTAssertEqual(MapRules.Status.paused.header?.label, "Viaje en pausa")
+        XCTAssertEqual(MapRules.Status.off.header?.label, "Sin avisos ahora")
+        XCTAssertEqual(MapRules.Status.idle.emptyNote, "Sin radares cerca")
+        XCTAssertEqual(MapRules.Status.probing.emptyNote, "Sin radares cerca")
+        XCTAssertEqual(MapRules.Status.driving.emptyNote, "Sin radares por delante")
+    }
+
+    func testOnlyWhatStopsTheWarningsShowsOnTheMap() {
+        XCTAssertTrue(MapRules.showsProblem(overall: .fail, warningsOff: false))
+        XCTAssertTrue(MapRules.showsProblem(overall: .warn, warningsOff: true), "paused until tomorrow")
+        XCTAssertFalse(MapRules.showsProblem(overall: .warn, warningsOff: false), "a row to review stays in Estado")
+        XCTAssertFalse(MapRules.showsProblem(overall: .ok, warningsOff: false))
+        XCTAssertFalse(MapRules.showsProblem(overall: nil, warningsOff: false), "no report yet")
+    }
+
+    func testLeavingWithTheMapOpenProbesAgain() {
+        XCTAssertTrue(MapRules.shouldProbe(state: .idle, speed: 5, age: 1))
+        XCTAssertFalse(MapRules.shouldProbe(state: .idle, speed: 1.4, age: 1), "walking")
+        XCTAssertFalse(MapRules.shouldProbe(state: .idle, speed: -1, age: 1), "no speed")
+        XCTAssertFalse(MapRules.shouldProbe(state: .idle, speed: 5, age: 60), "an old position")
+        XCTAssertFalse(MapRules.shouldProbe(state: .probing, speed: 5, age: 1))
+    }
+
+    @MainActor
+    func testTheAppOpensOnTheMapAndTheIntroductionEndsThere() {
+        let model = AppModel.shared
+        let (done, tab, onboarding) = (UserDefaults.standard.object(forKey: SettingsKey.onboardingDone), model.selectedTab, model.showOnboarding)
+        defer {
+            UserDefaults.standard.set(done, forKey: SettingsKey.onboardingDone)
+            (model.selectedTab, model.showOnboarding) = (tab, onboarding)
+        }
+        XCTAssertEqual(tab, .mapa)
+        model.selectedTab = .estado
+        model.finishOnboarding()
+        XCTAssertEqual(model.selectedTab, .mapa)
+        XCTAssertFalse(model.showOnboarding)
+    }
+
+    // MARK: Announced streets
+
+    private func streetPoint(_ id: String, metres: Double, name: String = "Calle Mayor", source: String = "leon", from: Int = 0) -> Radar {
+        Radar(
+            id: id, kind: .mobileAnnounced, role: .point, start: Geo.destination(from: leon, bearingDegrees: 90, metres: metres),
+            name: name, validFrom: day(from), validTo: day(2), source: source, attribution: ""
+        )
+    }
+
+    /// Four points of a 1.2 km street: one marker in the middle, a line from one end to the other, whatever the order of
+    /// the feed. The store keeps the four, so the alerts do too.
+    func testAnAnnouncedStreetIsOneMarkerWithALine() throws {
+        let points = [streetPoint("c", metres: 800), streetPoint("a", metres: 0), streetPoint("d", metres: 1200), streetPoint("b", metres: 500)]
+        let store = RadarStore(radars: points)
+        let items = MapRules.nearby(store: store, centre: leon, on: today)
+        XCTAssertEqual(items.count, 1)
+        let item = try XCTUnwrap(items.first)
+        XCTAssertTrue(["b", "c"].contains(item.id), "the middle, not an end: \(item.id)")
+        XCTAssertTrue(item.isStreet)
+        let line = try XCTUnwrap(item.line)
+        let ends = ["a", "b", "c", "d"].map { id in points.first { $0.id == id }!.start }
+        XCTAssertTrue(line == ends || line == ends.reversed(), "from one end to the other")
+        XCTAssertEqual(store.all.count, 4)
+        XCTAssertEqual(store.candidates(near: leon, within: Thresholds.mapRadiusM, on: today).count, 4, "the alerts keep every point")
+    }
+
+    func testPointsOfTheSameNameFarApartAreTwoStreets() {
+        let far = Thresholds.announcedStreetLinkM + 100
+        let points = [
+            streetPoint("a1", metres: 0), streetPoint("a2", metres: 300),
+            streetPoint("b1", metres: 300 + far), streetPoint("b2", metres: 600 + far), streetPoint("alone", metres: 600 + far * 2),
+        ]
+        let items = MapRules.nearby(store: RadarStore(radars: points), centre: leon, on: today)
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(items.filter(\.isStreet).count, 2)
+        XCTAssertNil(items.first { $0.id == "alone" }?.line)
+    }
+
+    func testOnlyTheSameAnnouncementIsMerged() {
+        let points = [
+            streetPoint("base", metres: 0), streetPoint("name", metres: 100, name: "Calle Menor"),
+            streetPoint("source", metres: 200, source: "murcia"), streetPoint("date", metres: 300, from: -1),
+            Radar(id: "fixed", kind: .fixed, role: .point, start: leon, name: "Calle Mayor", source: "leon", attribution: ""),
+        ]
+        XCTAssertEqual(Set(ids(points)), ["base", "name", "source", "date", "fixed"])
+    }
+
+    /// Panning to the edge of a street keeps its marker where it was: the whole street is one item or none.
+    func testAStreetAtTheEdgeOfTheMapKeepsItsMarker() {
+        let points = [streetPoint("in", metres: 4_500), streetPoint("mid", metres: 5_300), streetPoint("out", metres: 6_000)]
+        XCTAssertEqual(ids(points), ["mid"])
+        XCTAssertEqual(ids(points.map { streetPoint($0.id, metres: Geo.distance(leon, $0.start) + 20_000) }), [])
+    }
+
     func testTheMapMovesOnlyWhenThePositionDid() {
         XCTAssertTrue(MapRules.hasMoved(from: nil, to: leon))
         XCTAssertFalse(MapRules.hasMoved(from: leon, to: Geo.destination(from: leon, bearingDegrees: 0, metres: 3)))

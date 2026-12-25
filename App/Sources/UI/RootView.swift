@@ -1,7 +1,7 @@
 // Lane: app
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Tabs: Estado (first), map, settings.
+// Tabs: map (first), Estado with a badge while something is broken, settings.
 
 import SwiftUI
 
@@ -11,12 +11,13 @@ struct RootView: View {
     var body: some View {
         @Bindable var model = model
         TabView(selection: $model.selectedTab) {
-            NavigationStack { HealthView() }
-                .tabItem { Label("Estado", systemImage: "checklist") }
-                .tag(AppModel.Tab.estado)
             NavigationStack { MapView() }
                 .tabItem { Label("Mapa", systemImage: "map") }
                 .tag(AppModel.Tab.mapa)
+            NavigationStack { HealthView() }
+                .tabItem { Label("Estado", systemImage: "checklist") }
+                .badge(model.overall == .fail ? Text(verbatim: "!") : nil)
+                .tag(AppModel.Tab.estado)
             NavigationStack { SettingsView() }
                 .tabItem { Label("Ajustes", systemImage: "gearshape") }
                 .tag(AppModel.Tab.ajustes)

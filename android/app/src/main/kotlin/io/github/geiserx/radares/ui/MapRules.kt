@@ -12,6 +12,7 @@ import io.github.geiserx.radares.core.engine.DriveSnapshot
 import io.github.geiserx.radares.core.feed.FeedDecoder
 import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.feed.isAlertable
+import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
@@ -28,7 +29,6 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.log2
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -42,21 +42,75 @@ const val MAX_MARKERS = 250
 private const val CELLS = 14
 
 /**
- * The radars to draw in `box` at `now`: the ones that can warn, plus the unconfirmed reports (grey, never warned). An
- * expired or inactive radar is not drawn. A stretch counts when its own box touches the visible one. Zoomed out over
- * too many, one radar per grid cell stays; the grid is fixed to the ground, so panning does not reshuffle them.
+ * One radar to draw, and the points of its line: the two ends of a stretch, or every point of an announced street that
+ * the feed publishes as several radars (`radar` is then the middle one).
  */
-fun visibleRadars(store: RadarStore, box: MapBox, now: Instant): List<Radar> {
-    val inside = store.all.filter { r ->
-        val end = r.end ?: r.start
-        max(r.start.latitude, end.latitude) >= box.south && min(r.start.latitude, end.latitude) <= box.north &&
-            max(r.start.longitude, end.longitude) >= box.west && min(r.start.longitude, end.longitude) <= box.east &&
-            (r.isAlertable(now) || (r.active && r.kind == Kind.REPORTED))
+data class MapItem(val radar: Radar, val line: List<Coordinate>? = null) {
+    val isStreet: Boolean get() = line != null && radar.end == null
+}
+
+/**
+ * The announced streets among `radars` that the feed publishes as several points: same source, name and first day, each
+ * point within Thresholds.announcedStreetLinkM of another. Keyed by the id of every point: the middle one carries the
+ * line, the others null. Display only; the store and the engine keep every point.
+ */
+private fun announcedStreets(radars: List<Radar>): Map<String, List<Coordinate>?> {
+    val result = HashMap<String, List<Coordinate>?>()
+    radars.filter { it.kind == Kind.MOBILE_ANNOUNCED && it.end == null }
+        .groupBy { Triple(it.source, it.name, it.validFrom) }.values
+        .filter { it.size > 1 }
+        .forEach { points ->
+            val rest = points.toMutableList()
+            while (rest.isNotEmpty()) {
+                val street = mutableListOf(rest.removeAt(0))
+                var next = 0
+                while (next < street.size) {
+                    val from = street[next++].start
+                    val (near, far) = rest.partition { Geo.distance(from, it.start) <= Thresholds.announcedStreetLinkM }
+                    street += near
+                    rest.clear()
+                    rest += far
+                }
+                if (street.size == 1) continue
+                val centre = Coordinate(street.map { it.start.latitude }.average(), street.map { it.start.longitude }.average())
+                val middle = street.minBy { Geo.distance(it.start, centre) }
+                street.forEach { result[it.id] = null }
+                result[middle.id] = inOrder(street.map { it.start }, centre)
+            }
+        }
+    return result
+}
+
+/** The points of a street from one end to the other: the farthest from the middle first, then always the nearest left. */
+private fun inOrder(points: List<Coordinate>, centre: Coordinate): List<Coordinate> {
+    val rest = points.toMutableList()
+    val line = mutableListOf(rest.maxBy { Geo.distance(it, centre) })
+    rest.remove(line.first())
+    while (rest.isNotEmpty()) line += rest.minBy { Geo.distance(it, line.last()) }.also(rest::remove)
+    return line
+}
+
+/**
+ * The radars to draw in `box` at `now`: the ones that can warn, plus the unconfirmed reports (grey, never warned). An
+ * expired or inactive radar is not drawn. An announced street of several points is one item. A stretch or a street counts
+ * when its own box touches the visible one. Zoomed out over too many, one radar per grid cell stays; the grid is fixed to
+ * the ground, so panning does not reshuffle them.
+ */
+fun visibleItems(store: RadarStore, box: MapBox, now: Instant): List<MapItem> {
+    val shown = store.all.filter { it.isAlertable(now) || (it.active && it.kind == Kind.REPORTED) }
+    val streets = announcedStreets(shown)
+    val inside = shown.mapNotNull { r ->
+        val item = if (r.id in streets) MapItem(r, streets[r.id] ?: return@mapNotNull null) else MapItem(r, r.end?.let { listOf(r.start, it) })
+        val points = item.line ?: listOf(r.start)
+        item.takeIf {
+            points.maxOf { it.latitude } >= box.south && points.minOf { it.latitude } <= box.north &&
+                points.maxOf { it.longitude } >= box.west && points.minOf { it.longitude } <= box.east
+        }
     }
     if (inside.size <= MAX_MARKERS) return inside
     val latStep = cellSize(box.north - box.south)
     val lonStep = cellSize(box.east - box.west)
-    return inside.distinctBy { r ->
+    return inside.distinctBy { (r) ->
         // A stretch that starts outside counts in the edge cell, so the cells stay bounded.
         floor(r.start.latitude.coerceIn(box.south, box.north) / latStep) to
             floor(r.start.longitude.coerceIn(box.west, box.east) / lonStep)

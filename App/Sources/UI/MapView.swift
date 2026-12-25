@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The in-app map (design 4.4): the radars of the region on screen (points by kind, lines for stretches, unconfirmed
-// reports in grey), the user's position, the Estado strip above, and below whether the app is watching now and the
-// next or nearest radar. The map follows the user until they move it; the button follows again. The screen stays on
-// during a drive.
+// reports in grey, one marker per announced street), the user's position, a floating pill only when something stops the
+// warnings, and below the next or nearest radar, with the state of the drive when there is one. The map follows the user
+// until they move it; the button follows again. The screen stays on during a drive.
 
 import CoreLocation
 import MapKit
@@ -27,47 +27,53 @@ struct MapView: View {
     @State private var nearestInputs: MapRules.Inputs?
 
     var body: some View {
-        VStack(spacing: 0) {
-            EstadoStrip()
-            Map(position: $position) {
-                UserAnnotation()
-                ForEach(items) { item in
-                    let radar = item.radar
-                    if let line = item.line {
-                        MapPolyline(coordinates: line.map(\.cl))
-                            .stroke(radar.kind.color, lineWidth: 4)
-                    }
-                    Marker(
-                        radar.kind == .reported ? String(localized: "Sin confirmar") : radar.name,
-                        systemImage: radar.kind.symbol,
-                        coordinate: radar.start.cl
-                    )
-                        .tint(radar.kind.color)
+        Map(position: $position) {
+            UserAnnotation()
+            ForEach(items) { item in
+                let radar = item.radar
+                if let line = item.line {
+                    MapPolyline(coordinates: line.map(\.cl))
+                        .stroke(radar.kind.color.opacity(item.isStreet ? 0.45 : 1), lineWidth: 4)
                 }
-            }
-            .mapControls {
-                MapCompass()
-                MapScaleView()
-            }
-            .onMapCameraChange(frequency: .onEnd) { context in
-                cameraDistance = context.camera.distance
-                visible = MapRules.Query(
-                    centre: Coordinate(context.region.center),
-                    latitudeSpan: context.region.span.latitudeDelta, longitudeSpan: context.region.span.longitudeDelta
+                Marker(
+                    radar.kind == .reported ? String(localized: "Sin confirmar") : radar.name,
+                    systemImage: radar.kind.symbol,
+                    coordinate: radar.start.cl
                 )
-                refreshItems()
+                    .tint(radar.kind.color)
             }
-            .onChange(of: position.positionedByUser) { _, byUser in
-                // A drag or a pinch: the map is the user's until the button is pressed.
-                if byUser { following = false }
-            }
-            .overlay(alignment: .topTrailing) { recentreButton }
-            .safeAreaInset(edge: .bottom) {
+        }
+        .mapControls {
+            MapCompass()
+            MapScaleView()
+        }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            cameraDistance = context.camera.distance
+            visible = MapRules.Query(
+                centre: Coordinate(context.region.center),
+                latitudeSpan: context.region.span.latitudeDelta, longitudeSpan: context.region.span.longitudeDelta
+            )
+            refreshItems()
+        }
+        .onChange(of: position.positionedByUser) { _, byUser in
+            // A drag or a pinch: the map is the user's until the button is pressed.
+            if byUser { following = false }
+        }
+        .overlay(alignment: .top) { ProblemPill() }
+        .overlay(alignment: .topTrailing) { recentreButton }
+        .safeAreaInset(edge: .bottom) {
+            // Before the first position and the first feed nobody knows what is near: no card rather than "none".
+            if status.header != nil || nearest != nil || nearestInputs != nil {
                 DriveCard(status: status, radar: nearest?.radar, metres: nearest?.metres)
                     .padding()
             }
         }
         .task {
+            // Keep foreground position fresh while the map is visible so movement triggers a re-probe.
+            AppModel.locationManager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            AppModel.locationManager.distanceFilter = 20
+            AppModel.locationManager.startUpdatingLocation()
+            defer { AppModel.locationManager.stopUpdatingLocation() }
             // While driving the card follows the engine; the snapshot is a cheap actor read.
             while !Task.isCancelled {
                 await model.refreshDriveSnapshot()
@@ -138,6 +144,12 @@ struct MapView: View {
             refreshNearest()
         }
         refreshItems()
+        // Opening the app probes for a few seconds only. A driver who sat still that long and leaves with the map open
+        // gets the next probe here, without waiting for a wake-up.
+        if let last = AppModel.locationManager.location,
+           MapRules.shouldProbe(state: model.driveState, speed: last.speed, age: -last.timestamp.timeIntervalSinceNow) {
+            Task { await LocationCoordinator.shared.startForegroundDriveIfWanted() }
+        }
     }
 
     private func centre(on point: Coordinate) {
@@ -250,6 +262,16 @@ enum MapRules {
         }
     }
 
+    /// The pill on the map: only what stops the warnings. A row to review stays in Estado.
+    static func showsProblem(overall: HealthItem.Status?, warningsOff: Bool) -> Bool {
+        overall == .fail || warningsOff
+    }
+
+    /// The map is open, nothing runs and the phone has just moved faster than walking.
+    static func shouldProbe(state: DriveState, speed: Double, age: TimeInterval) -> Bool {
+        state == .idle && speed >= Thresholds.probeMovingSpeedMps && age < 10
+    }
+
     /// The screen stays on while the car drives and through a short stop; a parked car lets it sleep.
     static let awakeWhilePausedSeconds: TimeInterval = 300
 
@@ -268,11 +290,62 @@ enum MapRules {
         old.map { Geo.distance($0, new) >= movedMetres } ?? true
     }
 
-    /// One radar to draw, and for a stretch the coordinates of its line (the road when there is one, else the chord).
+    /// One radar to draw, and for a stretch the coordinates of its line (the road when there is one, else the chord). An
+    /// announced street published as several points is one item: its middle point, and a line through all of them.
     struct Item: Identifiable, Equatable {
         let radar: Radar
         let line: [Coordinate]?
         var id: String { radar.id }
+        var isStreet: Bool { radar.end == nil && line != nil }
+    }
+
+    /// The announced streets among `radars` that the feed publishes as several points: same source, name and first day,
+    /// each point within `announcedStreetLinkM` of another. Keyed by the id of every point: the middle one carries the
+    /// line, the others nil. Display only; the store and the engine keep every point.
+    static func announcedStreets(_ radars: [Radar]) -> [String: [Coordinate]?] {
+        struct Key: Hashable {
+            let source: String, name: String, validFrom: Date?
+        }
+        var points = Dictionary(grouping: radars.filter { $0.kind == .mobileAnnounced && $0.end == nil }) {
+            Key(source: $0.source, name: $0.name, validFrom: $0.validFrom)
+        }
+        points = points.filter { $0.value.count > 1 }
+        var result: [String: [Coordinate]?] = [:]
+        for var rest in points.values {
+            while let first = rest.first {
+                rest.removeFirst()
+                var street = [first]
+                var next = 0
+                while next < street.count {
+                    let from = street[next].start
+                    street += rest.filter { Geo.distance(from, $0.start) <= Thresholds.announcedStreetLinkM }
+                    rest.removeAll { Geo.distance(from, $0.start) <= Thresholds.announcedStreetLinkM }
+                    next += 1
+                }
+                guard street.count > 1 else { continue }
+                let centre = Coordinate(
+                    latitude: street.map(\.start.latitude).reduce(0, +) / Double(street.count),
+                    longitude: street.map(\.start.longitude).reduce(0, +) / Double(street.count)
+                )
+                let middle = street.min { Geo.distance($0.start, centre) < Geo.distance($1.start, centre) }!
+                for radar in street { result.updateValue(nil, forKey: radar.id) }
+                result.updateValue(inOrder(street.map(\.start), centre: centre), forKey: middle.id)
+            }
+        }
+        return result
+    }
+
+    /// The points of a street from one end to the other: the farthest from the middle first, then always the nearest left.
+    private static func inOrder(_ points: [Coordinate], centre: Coordinate) -> [Coordinate] {
+        var rest = points
+        var line: [Coordinate] = []
+        var at = rest.indices.max { Geo.distance(rest[$0], centre) < Geo.distance(rest[$1], centre) }
+        while let index = at {
+            let point = rest.remove(at: index)
+            line.append(point)
+            at = rest.indices.min { Geo.distance(rest[$0], point) < Geo.distance(rest[$1], point) }
+        }
+        return line
     }
 
     /// Drawn at all: a radar that can warn on `day`, or an unconfirmed report (grey). An announced mobile radar whose
@@ -316,8 +389,13 @@ enum MapRules {
                 Geo.distanceToChord(point: centre, from: a, to: b) <= halfDiagonal
             }
         }
-        return store.all.compactMap { radar in
-            guard isShown(radar, on: day) else { return nil }
+        let shown = store.all.filter { isShown($0, on: day) }
+        let streets = announcedStreets(shown)
+        return shown.compactMap { radar in
+            if let street = streets[radar.id] {
+                guard let line = street, line.contains(where: inBox) || crosses(line) else { return nil }
+                return Item(radar: radar, line: line)
+            }
             guard let end = radar.end else {
                 return inBox(radar.start) ? Item(radar: radar, line: nil) : nil
             }
@@ -331,39 +409,44 @@ enum MapRules {
     }
 }
 
-/// The worst Estado row, one line above the map; tapping it opens Estado.
-struct EstadoStrip: View {
+/// Something stops the warnings: a small pill floating on the map, away from the bars; tapping it opens Estado.
+struct ProblemPill: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Button {
-            model.selectedTab = .estado
-        } label: {
-            HStack {
-                Image(systemName: model.overall?.symbol ?? "hourglass")
-                if let off = model.warningsOff {
-                    Text(off.detail)
-                } else {
-                    switch model.overall {
-                    case .ok: Text("Todo listo para avisar")
-                    case .warn: Text("Avisa, con puntos por revisar")
-                    case .fail: Text("Hay un problema: toca para verlo")
-                    case nil: Text("Comprobando el estado…")
+        if MapRules.showsProblem(overall: model.overall, warningsOff: model.warningsOff != nil) {
+            Button {
+                model.selectedTab = .estado
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Group {
+                        if let off = model.warningsOff {
+                            Text(off.detail)
+                        } else {
+                            Text("Hay un problema: toca para verlo")
+                        }
                     }
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                .shadow(color: .black.opacity(0.2), radius: 4, y: 1)
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            .background(model.overall?.color ?? .gray)
+            .buttonStyle(.plain)
+            .padding(.top, 12)
+            // Clear of the button and the compass on the right.
+            .padding(.horizontal, 64)
         }
     }
 }
 
-/// The card under the map: whether warnings are running, then the radar.
+/// The card under the map: the radar, under a line about the drive only when there is one or no warning will come.
 struct DriveCard: View {
     let status: MapRules.Status
     let radar: Radar?
@@ -371,16 +454,18 @@ struct DriveCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label {
-                Text(status.label)
-            } icon: {
-                Image(systemName: status.symbol).foregroundStyle(status.color)
+            if let header = status.header {
+                Label {
+                    Text(header.label)
+                } icon: {
+                    Image(systemName: header.symbol).foregroundStyle(header.color)
+                }
+                .font(.subheadline.weight(.semibold))
             }
-            .font(.subheadline.weight(.semibold))
             if let radar, let metres {
                 NearestRow(radar: radar, metres: metres)
-            } else if status == .driving {
-                Text("Sin radares por delante").font(.subheadline).foregroundStyle(.secondary)
+            } else if let note = status.emptyNote {
+                Text(note).font(.subheadline).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -390,33 +475,28 @@ struct DriveCard: View {
 }
 
 extension MapRules.Status {
-    var label: LocalizedStringKey {
+    struct Header: Equatable {
+        let label: LocalizedStringKey
+        let symbol: String
+        let color: Color
+    }
+
+    /// Nil while parked, and while the app finds out by itself whether the car moves: nothing the user has to read.
+    var header: Header? {
         switch self {
-        case .off: "Sin avisos ahora"
-        case .idle: "Sin viaje: vista previa"
-        case .probing: "Comprobando si conduces"
-        case .driving: "En viaje: avisos activos"
-        case .paused: "Viaje en pausa"
+        case .off: Header(label: "Sin avisos ahora", symbol: "bell.slash.fill", color: .red)
+        case .idle, .probing: nil
+        case .driving: Header(label: "En viaje · avisos activos", symbol: "car.fill", color: .green)
+        case .paused: Header(label: "Viaje en pausa", symbol: "pause.circle.fill", color: .orange)
         }
     }
 
-    var symbol: String {
+    /// What the card says with no radar to show; nil when its header is enough.
+    var emptyNote: LocalizedStringKey? {
         switch self {
-        case .off: "bell.slash.fill"
-        case .idle: "eye"
-        case .probing: "location.magnifyingglass"
-        case .driving: "car.fill"
-        case .paused: "pause.circle.fill"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .off: .red
-        case .idle: .secondary
-        case .probing: .blue
-        case .driving: .green
-        case .paused: .orange
+        case .idle, .probing: "Sin radares cerca"
+        case .driving: "Sin radares por delante"
+        case .off, .paused: nil
         }
     }
 }

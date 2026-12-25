@@ -6,7 +6,7 @@
 // re-takes it within the first second of every launch; the wake-ups; the motion gate; the drive session.
 // `bootstrap(launchedInBackground:)` runs from didFinishLaunching: the persisted drive sets the state at once, the
 // rest runs in `bootstrapTask`; a persisted drive resumes its loop, a background launch while idle starts the stream
-// first and then probes, and a scene coming to the front probes (under Always) or starts the drive (the degraded
+// first and then probes, and a scene coming to the front probes (under Always; briefly when the phone is still) or starts the drive (the degraded
 // While-Using mode, `LocationRules.foregroundStart`). The public controls wait for the bootstrap.
 //
 // "Avisos" has one stored setting, `warningsEnabled`, on until the user turns it off. Whenever it is on and there is
@@ -50,6 +50,7 @@ public struct LocationHealth: Sendable, Hashable {
     public var sessionTaken: Bool
     public var parkedFenceFlags: [String]
     public var parkedFenceIdentifierPresent: Bool
+    public var parkedFenceAwaitingFix: Bool
     public var slcStarted: Bool
     public var lastSlcDelivery: Date?
     public var motionAuthorization: HealthInputs.MotionAuthorization
@@ -137,11 +138,16 @@ public actor LocationCoordinator {
 
     private struct Probe {
         var startedAt: Date
-        /// Started by a scene (the app opened, CarPlay): it waits longer and does not end on a stationary fix.
+        /// Started or joined by a scene (the app opened, CarPlay): it waits longer.
         var foreground: Bool
+        /// Started by opening the app on the phone, not by CarPlay or a wake-up: it ends soon when the phone is still.
+        var opened: Bool
+        var stillFixes = 0
         var wake: WakeSource?
         var wakeAt: Date?
         var deadline: Date
+        /// The unshortened probe deadline, restored if a stationary cap no longer applies.
+        var normalDeadline: Date
         var detector = DrivingDetector()
         var maxSpeed: Double?
         var moved = false
@@ -416,15 +422,17 @@ public actor LocationCoordinator {
         let precise: Bool
         let parkedFlags: [String]
         let parkedPresent: Bool
+        let parkedAwaitingFix: Bool
         let slcStarted: Bool
         let lastSlc: Date?
         if let wakeUps {
-            (authorization, precise, parkedFlags, parkedPresent, slcStarted, lastSlc) = await MainActor.run {
+            (authorization, precise, parkedFlags, parkedPresent, parkedAwaitingFix, slcStarted, lastSlc) = await MainActor.run {
                 (
                     Self.map(wakeUps.authorizationStatus),
                     wakeUps.accuracyAuthorization == .fullAccuracy,
                     wakeUps.lastParkedFlags,
                     wakeUps.parkedConditionPresent,
+                    wakeUps.fenceCenter == nil,
                     wakeUps.slcStarted,
                     wakeUps.lastSlcDelivery
                 )
@@ -434,6 +442,7 @@ public actor LocationCoordinator {
             precise = true
             parkedFlags = []
             parkedPresent = false
+            parkedAwaitingFix = false
             slcStarted = false
             lastSlc = nil
         }
@@ -444,6 +453,7 @@ public actor LocationCoordinator {
             sessionTaken: sessionTaken,
             parkedFenceFlags: parkedFlags,
             parkedFenceIdentifierPresent: parkedPresent,
+            parkedFenceAwaitingFix: parkedAwaitingFix,
             slcStarted: slcStarted,
             lastSlcDelivery: lastSlc,
             motionAuthorization: MotionGate.authorization,
@@ -477,11 +487,13 @@ public actor LocationCoordinator {
             await startDrive(reason: .foreground)
         case .probe:
             logger.info("foreground start: probing")
-            await beginProbe(wake: nil, at: Date(), foreground: true, holdsActivity: foreground)
+            await beginProbe(wake: nil, at: Date(), foreground: true, opened: !carPlay, holdsActivity: foreground)
         case .none:
             guard state != .idle else { return }
             if probe != nil {
                 probe?.foreground = true
+                // The phone is in a car now: sitting still says nothing any more.
+                if carPlay { probe?.opened = false }
                 extendProbe(by: Thresholds.probeForegroundSeconds)
             }
             healStream()
@@ -568,13 +580,17 @@ public actor LocationCoordinator {
 
     /// `foreground`: a scene started it, so it waits longer. `holdsActivity`: the app is in front, so the background
     /// activity session can be taken; taken in the background iOS ignores it and the next real one would be skipped.
-    private func beginProbe(wake: WakeSource?, at date: Date, foreground: Bool = false, holdsActivity: Bool = false) async {
+    /// `opened`: the user opened the app on the phone, so a phone that is clearly still ends it within seconds.
+    private func beginProbe(
+        wake: WakeSource?, at date: Date, foreground: Bool = false, opened: Bool = false, holdsActivity: Bool = false
+    ) async {
         guard case .idle = state else { return }
         setState(.probing)
         let now = Date()
+        let initialDeadline = now.addingTimeInterval(foreground ? Thresholds.probeForegroundSeconds : Thresholds.probeSeconds)
         var probe = Probe(
-            startedAt: now, foreground: foreground, wake: wake, wakeAt: wake == nil && foreground ? nil : date,
-            deadline: now.addingTimeInterval(foreground ? Thresholds.probeForegroundSeconds : Thresholds.probeSeconds)
+            startedAt: now, foreground: foreground, opened: opened, wake: wake, wakeAt: wake == nil && foreground ? nil : date,
+            deadline: initialDeadline, normalDeadline: initialDeadline
         )
         // The stream first: it is what keeps a woken process alive. The gate runs beside it and only shortens.
         startStream()
@@ -584,7 +600,17 @@ public actor LocationCoordinator {
             guard !Task.isCancelled else { return }
             await self?.motionResult(result)
         }
-        probe.timeoutTask = Task { [weak self] in
+        probe.timeoutTask = probeTimeout()
+        self.probe = probe
+        logger.info("probe started, wake \(String(describing: wake), privacy: .public), foreground \(foreground, privacy: .public)")
+        if holdsActivity {
+            await driveSession.holdBackgroundActivity()
+            if case .idle = state { await driveSession.releaseBackgroundActivity() }
+        }
+    }
+
+    private func probeTimeout() -> Task<Void, Never> {
+        Task { [weak self] in
             // The deadline moves while the car does, so it is read again after every sleep.
             while let deadline = await self?.probe?.deadline, deadline > Date() {
                 // A cancelled sleep throws; swallowing it would run the timeout on a probe that already ended.
@@ -597,17 +623,13 @@ public actor LocationCoordinator {
             guard !Task.isCancelled else { return }
             await self?.probeTimedOut()
         }
-        self.probe = probe
-        logger.info("probe started, wake \(String(describing: wake), privacy: .public), foreground \(foreground, privacy: .public)")
-        if holdsActivity {
-            await driveSession.holdBackgroundActivity()
-            if case .idle = state { await driveSession.releaseBackgroundActivity() }
-        }
     }
 
     private func extendProbe(by seconds: Double) {
         guard let current = probe else { return }
-        probe?.deadline = LocationRules.extendedDeadline(current.deadline, startedAt: current.startedAt, by: seconds, now: Date())
+        let extended = LocationRules.extendedDeadline(current.normalDeadline, startedAt: current.startedAt, by: seconds, now: Date())
+        probe?.normalDeadline = extended
+        probe?.deadline = max(current.deadline, extended)
     }
 
     /// A wake-up names the drive; a probe the user started and no wake-up joined is a foreground start.
@@ -638,7 +660,9 @@ public actor LocationCoordinator {
             current.maxSpeed = max(current.maxSpeed ?? 0, speed)
             if speed >= Thresholds.probeMovingSpeedMps { current.moved = true }
         }
+        current.normalDeadline = LocationRules.probeDeadline(current.normalDeadline, startedAt: current.startedAt, speed: fix.speed, now: now)
         current.deadline = LocationRules.probeDeadline(current.deadline, startedAt: current.startedAt, speed: fix.speed, now: now)
+        current.stillFixes = LocationRules.stillFixes(current.stillFixes, after: fix, startedAt: current.startedAt, now: now)
         let signal = current.detector.ingest(fix)
         probe = current
         if signal == .started {
@@ -650,6 +674,27 @@ public actor LocationCoordinator {
         if fix.isStationary, LocationRules.stationaryEndsProbe(foreground: current.foreground, moved: current.moved, startedAt: current.startedAt, now: now) {
             endProbe(result: .idle)
             await goIdle()
+            return
+        }
+        if let end = LocationRules.stillDeadline(
+            opened: current.opened, moved: current.moved, woken: current.wake != nil, stationary: fix.isStationary,
+            speed: fix.speed, stillFixes: current.stillFixes, startedAt: current.startedAt, now: now
+        ) {
+            guard end < current.deadline else { return }
+            if end <= now {
+                endProbe(result: .idle)
+                await goIdle()
+            } else {
+                // Earlier than what the timeout sleeps for: it starts again on the new deadline.
+                current.timeoutTask?.cancel()
+                probe?.deadline = end
+                probe?.timeoutTask = probeTimeout()
+            }
+        } else if current.deadline < current.normalDeadline {
+            // Movement resumed before the stationary cap expired: restore the normal probe deadline.
+            current.timeoutTask?.cancel()
+            probe?.deadline = current.normalDeadline
+            probe?.timeoutTask = probeTimeout()
         }
     }
 

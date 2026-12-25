@@ -4,10 +4,12 @@
 
 package io.github.geiserx.radares.ui
 
+import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.DrivePhase
 import io.github.geiserx.radares.core.engine.DriveSnapshot
 import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
@@ -89,7 +91,56 @@ class MapRulesTest {
                 radar("across", 40.8, kind = Kind.STRETCH, end = Coordinate(41.2, -1.0)),
             ),
         )
-        assertEquals(listOf("in", "note", "across"), visibleRadars(store, box, now).map { it.id })
+        assertEquals(listOf("in", "note", "across"), visibleItems(store, box, now).map { it.radar.id })
+    }
+
+    private fun streetPoint(id: String, metres: Double, name: String = "Calle Mayor", source: String = "leon", from: String = "2026-12-23T23:00:00Z") =
+        radar(id, 41.0, kind = Kind.MOBILE_ANNOUNCED).copy(
+            start = Geo.destination(me, 90.0, metres), name = name, source = source,
+            validFrom = Instant.parse(from), validTo = Instant.parse("2026-12-25T23:00:00Z"),
+        )
+
+    /** One marker in the middle and a line from end to end, whatever the order of the feed; the store keeps every point. */
+    @Test
+    fun anAnnouncedStreetIsOneMarkerWithALine() {
+        val points = listOf(streetPoint("c", 800.0), streetPoint("a", 0.0), streetPoint("d", 1200.0), streetPoint("b", 500.0))
+        val store = RadarStore(points)
+        val item = visibleItems(store, box, now).single()
+        assertTrue(item.radar.id in listOf("b", "c"), "the middle, not an end: ${item.radar.id}")
+        assertTrue(item.isStreet)
+        val ends = listOf("a", "b", "c", "d").map { id -> points.first { it.id == id }.start }
+        assertTrue(item.line == ends || item.line == ends.reversed(), "from one end to the other")
+        assertEquals(4, store.candidates(me, Thresholds.mapRadiusM, now).size, "the alerts keep every point")
+    }
+
+    @Test
+    fun pointsOfTheSameNameFarApartAreTwoStreets() {
+        val far = Thresholds.announcedStreetLinkM + 100
+        val points = listOf(
+            streetPoint("a1", 0.0), streetPoint("a2", 300.0),
+            streetPoint("b1", 300 + far), streetPoint("b2", 600 + far), streetPoint("alone", 600 + far * 2),
+        )
+        val items = visibleItems(RadarStore(points), box, now)
+        assertEquals(3, items.size)
+        assertEquals(2, items.count { it.isStreet })
+        assertEquals(null, items.single { it.radar.id == "alone" }.line)
+    }
+
+    @Test
+    fun onlyTheSameAnnouncementIsMerged() {
+        val points = listOf(
+            streetPoint("base", 0.0), streetPoint("name", 100.0, name = "Calle Menor"), streetPoint("source", 200.0, source = "murcia"),
+            streetPoint("date", 300.0, from = "2026-12-22T23:00:00Z"), radar("fixed", 41.0).copy(name = "Calle Mayor", source = "leon"),
+        )
+        assertEquals(listOf("base", "name", "source", "date", "fixed"), visibleItems(RadarStore(points), box, now).map { it.radar.id })
+    }
+
+    /** Panning past a part of a street keeps its marker where it was: the whole street is one item or none. */
+    @Test
+    fun aStreetAtTheEdgeOfTheMapKeepsItsMarker() {
+        val store = RadarStore(listOf(streetPoint("in", 0.0), streetPoint("mid", 800.0), streetPoint("out", 1500.0)))
+        assertEquals(listOf("mid"), visibleItems(store, MapBox(40.9, 41.1, -1.1, -0.998), now).map { it.radar.id })
+        assertEquals(emptyList<String>(), visibleItems(store, MapBox(40.9, 41.1, -1.1, -1.01), now).map { it.radar.id })
     }
 
     /** The map lies still over an announcement for tomorrow: midnight in Madrid (23:00 UTC) draws it, midnight UTC does not. */
@@ -101,7 +152,7 @@ class MapRulesTest {
         val store = RadarStore(
             listOf(radar("tomorrow", 41.0, kind = Kind.MOBILE_ANNOUNCED).copy(validFrom = Instant.parse("2026-12-24T23:00:00Z"), validTo = Instant.parse("2026-12-24T23:00:00Z"))),
         )
-        val drawn = madridDays(clock).map { currentTime / 60_000 to visibleRadars(store, box, clock()).map { r -> r.id } }.take(3).toList()
+        val drawn = madridDays(clock).map { currentTime / 60_000 to visibleItems(store, box, clock()).map { it.radar.id } }.take(3).toList()
         assertEquals(listOf(0L to emptyList(), 30L to listOf("tomorrow"), (30L + 24 * 60) to emptyList<String>()), drawn)
     }
 
@@ -109,13 +160,13 @@ class MapRulesTest {
     fun zoomedOutTheMarkersAreCappedAndStillCoverTheMap() {
         val spain = MapBox(south = 36.0, north = 44.0, west = -9.0, east = 3.0)
         val store = RadarStore((0 until 80 * 80).map { radar("r$it", 36.0 + (it / 80) * 0.1, -9.0 + (it % 80) * 0.15) })
-        val drawn = visibleRadars(store, spain, now)
+        val drawn = visibleItems(store, spain, now)
         assertTrue(drawn.size in 50..MAX_MARKERS, "${drawn.size}")
         for (south in listOf(true, false)) for (west in listOf(true, false)) {
-            assertTrue(drawn.any { (it.start.latitude < 40) == south && (it.start.longitude < -3) == west })
+            assertTrue(drawn.any { (it.radar.start.latitude < 40) == south && (it.radar.start.longitude < -3) == west })
         }
         // A small pan keeps the same markers, apart from the edges.
-        val panned = visibleRadars(store, MapBox(36.05, 44.05, -8.95, 3.05), now)
+        val panned = visibleItems(store, MapBox(36.05, 44.05, -8.95, 3.05), now)
         assertTrue(panned.count { it in drawn } > drawn.size * 3 / 4, "${panned.count { it in drawn }} of ${drawn.size}")
     }
 }
