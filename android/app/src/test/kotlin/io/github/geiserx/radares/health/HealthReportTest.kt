@@ -83,6 +83,12 @@ class HealthReportTest {
 
     @Test fun refresh() {
         assertStatus(HealthStatus.OK, healthy, HealthIds.REFRESH)
+        assertStatus(HealthStatus.OK, healthy.copy(lastRefreshRun = null), HealthIds.REFRESH)
+        assertStatus(
+            HealthStatus.AMBER,
+            healthy.copy(lastRefreshRun = null, feedFetchedAt = now.minus(Duration.ofDays(4))),
+            HealthIds.REFRESH,
+        )
         assertStatus(HealthStatus.RED, healthy.copy(backgroundRestricted = true), HealthIds.REFRESH)
         assertStatus(HealthStatus.RED, healthy.copy(refreshScheduled = false), HealthIds.REFRESH)
         assertStatus(HealthStatus.AMBER, healthy.copy(lastRefreshRun = now.minus(Duration.ofDays(4))), HealthIds.REFRESH)

@@ -140,6 +140,15 @@ private fun refresh(i: HealthInputs, t: Text): HealthRow {
         return HealthRow(HealthIds.REFRESH, HealthStatus.RED, title, t("Actualización periódica no programada", "Periodic refresh not scheduled"))
     }
     val age = days(i.lastRefreshRun, i.now)
+    if (age == null) {
+        val feedAge = days(i.feedFetchedAt, i.now)
+        if (feedAge != null && feedAge <= Thresholds.bgRefreshSilentDays) {
+            return HealthRow(
+                HealthIds.REFRESH, HealthStatus.OK, title,
+                t("Programada, esperando primera ejecución", "Scheduled, awaiting first run"),
+            )
+        }
+    }
     if (age == null || age > Thresholds.bgRefreshSilentDays) {
         val silent = Thresholds.bgRefreshSilentDays.toInt()
         return HealthRow(HealthIds.REFRESH, HealthStatus.AMBER, title, t("Sin ejecución en $silent días", "No run in $silent days"))
