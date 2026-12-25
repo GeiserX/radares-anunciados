@@ -69,6 +69,11 @@ struct MapView: View {
             }
         }
         .task {
+            // Keep foreground position fresh while the map is visible so movement triggers a re-probe.
+            AppModel.locationManager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            AppModel.locationManager.distanceFilter = 20
+            AppModel.locationManager.startUpdatingLocation()
+            defer { AppModel.locationManager.stopUpdatingLocation() }
             // While driving the card follows the engine; the snapshot is a cheap actor read.
             while !Task.isCancelled {
                 await model.refreshDriveSnapshot()

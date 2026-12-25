@@ -218,12 +218,20 @@ final class LocationCoordinatorTests: XCTestCase {
     func testOnlyAnOpenedAppThatNeverMovedEndsItsProbeEarly() {
         let start = Date(timeIntervalSince1970: 1000)
         let now = start.addingTimeInterval(5)
-        func end(opened: Bool = true, moved: Bool = false, woken: Bool = false, stationary: Bool = false, still: Int = Thresholds.probeStillFixes) -> Date? {
-            LocationRules.stillDeadline(opened: opened, moved: moved, woken: woken, stationary: stationary, stillFixes: still, startedAt: start, now: now)
+        func end(
+            opened: Bool = true, moved: Bool = false, woken: Bool = false, stationary: Bool = false,
+            speed: Double? = nil, still: Int = Thresholds.probeStillFixes
+        ) -> Date? {
+            LocationRules.stillDeadline(
+                opened: opened, moved: moved, woken: woken, stationary: stationary,
+                speed: speed, stillFixes: still, startedAt: start, now: now
+            )
         }
         XCTAssertEqual(end(), now)
         XCTAssertNil(end(still: Thresholds.probeStillFixes - 1))
         XCTAssertEqual(end(stationary: true, still: 1), start.addingTimeInterval(Thresholds.probeStationarySeconds))
+        XCTAssertNil(end(stationary: true, speed: Thresholds.stationaryMaxSpeedMps, still: 0))
+        XCTAssertEqual(end(stationary: true, speed: 0, still: 1), start.addingTimeInterval(Thresholds.probeStationarySeconds))
         XCTAssertNil(end(opened: false, stationary: true))
         XCTAssertNil(end(moved: true, stationary: true), "a red light")
         XCTAssertNil(end(woken: true, stationary: true))

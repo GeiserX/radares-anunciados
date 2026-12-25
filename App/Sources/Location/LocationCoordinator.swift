@@ -146,6 +146,8 @@ public actor LocationCoordinator {
         var wake: WakeSource?
         var wakeAt: Date?
         var deadline: Date
+        /// The unshortened probe deadline, restored if a stationary cap no longer applies.
+        var normalDeadline: Date
         var detector = DrivingDetector()
         var maxSpeed: Double?
         var moved = false
@@ -585,9 +587,10 @@ public actor LocationCoordinator {
         guard case .idle = state else { return }
         setState(.probing)
         let now = Date()
+        let initialDeadline = now.addingTimeInterval(foreground ? Thresholds.probeForegroundSeconds : Thresholds.probeSeconds)
         var probe = Probe(
             startedAt: now, foreground: foreground, opened: opened, wake: wake, wakeAt: wake == nil && foreground ? nil : date,
-            deadline: now.addingTimeInterval(foreground ? Thresholds.probeForegroundSeconds : Thresholds.probeSeconds)
+            deadline: initialDeadline, normalDeadline: initialDeadline
         )
         // The stream first: it is what keeps a woken process alive. The gate runs beside it and only shortens.
         startStream()
@@ -624,7 +627,9 @@ public actor LocationCoordinator {
 
     private func extendProbe(by seconds: Double) {
         guard let current = probe else { return }
-        probe?.deadline = LocationRules.extendedDeadline(current.deadline, startedAt: current.startedAt, by: seconds, now: Date())
+        let extended = LocationRules.extendedDeadline(current.normalDeadline, startedAt: current.startedAt, by: seconds, now: Date())
+        probe?.normalDeadline = extended
+        probe?.deadline = max(current.deadline, extended)
     }
 
     /// A wake-up names the drive; a probe the user started and no wake-up joined is a foreground start.
@@ -655,6 +660,7 @@ public actor LocationCoordinator {
             current.maxSpeed = max(current.maxSpeed ?? 0, speed)
             if speed >= Thresholds.probeMovingSpeedMps { current.moved = true }
         }
+        current.normalDeadline = LocationRules.probeDeadline(current.normalDeadline, startedAt: current.startedAt, speed: fix.speed, now: now)
         current.deadline = LocationRules.probeDeadline(current.deadline, startedAt: current.startedAt, speed: fix.speed, now: now)
         current.stillFixes = LocationRules.stillFixes(current.stillFixes, after: fix, startedAt: current.startedAt, now: now)
         let signal = current.detector.ingest(fix)
@@ -670,17 +676,24 @@ public actor LocationCoordinator {
             await goIdle()
             return
         }
-        guard let end = LocationRules.stillDeadline(
+        if let end = LocationRules.stillDeadline(
             opened: current.opened, moved: current.moved, woken: current.wake != nil, stationary: fix.isStationary,
-            stillFixes: current.stillFixes, startedAt: current.startedAt, now: now
-        ), end < current.deadline else { return }
-        if end <= now {
-            endProbe(result: .idle)
-            await goIdle()
-        } else {
-            // Earlier than what the timeout sleeps for: it starts again on the new deadline.
+            speed: fix.speed, stillFixes: current.stillFixes, startedAt: current.startedAt, now: now
+        ) {
+            guard end < current.deadline else { return }
+            if end <= now {
+                endProbe(result: .idle)
+                await goIdle()
+            } else {
+                // Earlier than what the timeout sleeps for: it starts again on the new deadline.
+                current.timeoutTask?.cancel()
+                probe?.deadline = end
+                probe?.timeoutTask = probeTimeout()
+            }
+        } else if current.deadline < current.normalDeadline {
+            // Movement resumed before the stationary cap expired: restore the normal probe deadline.
             current.timeoutTask?.cancel()
-            probe?.deadline = end
+            probe?.deadline = current.normalDeadline
             probe?.timeoutTask = probeTimeout()
         }
     }

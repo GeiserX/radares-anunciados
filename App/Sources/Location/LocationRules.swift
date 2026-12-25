@@ -67,11 +67,15 @@ enum LocationRules {
     }
 
     /// When a probe the user started by opening the app ends because the phone is clearly still; nil leaves its deadline
-    /// alone. Never once something moved (a red light is not the end) or a wake-up joined it.
-    static func stillDeadline(opened: Bool, moved: Bool, woken: Bool, stationary: Bool, stillFixes: Int, startedAt: Date, now: Date) -> Date? {
+    /// alone. Never once something moved (a red light is not the end) or a wake-up joined it. A speed at or above
+    /// `stationaryMaxSpeedMps` overrides a stale stationary flag.
+    static func stillDeadline(
+        opened: Bool, moved: Bool, woken: Bool, stationary: Bool, speed: Double? = nil, stillFixes: Int, startedAt: Date, now: Date
+    ) -> Date? {
         guard opened, !moved, !woken else { return nil }
         if stillFixes >= Thresholds.probeStillFixes { return now }
-        return stationary ? max(now, startedAt.addingTimeInterval(Thresholds.probeStationarySeconds)) : nil
+        let trulyStationary = stationary && (speed.map { $0 < Thresholds.stationaryMaxSpeedMps } ?? true)
+        return trulyStationary ? max(now, startedAt.addingTimeInterval(Thresholds.probeStationarySeconds)) : nil
     }
 
     /// The driver left the car: walking is the latest activity and began after the car came to rest. Walking to the car
