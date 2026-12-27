@@ -50,11 +50,13 @@ On first launch the app walks you through three screens: location (allow "Always
 
 ### Android
 
-Android 10 or later. Download `radares-anunciados-X.Y.Z.apk` from the newest [`android-v*` release](https://github.com/GeiserX/radares-anunciados/releases), check its signing certificate against the fingerprint in [docs/ANDROID.md](docs/ANDROID.md#verifying-a-download), and install it. The app then asks for three permissions:
+Android 8.0 or later. Download `radares-anunciados-X.Y.Z.apk` from the newest [`android-v*` release](https://github.com/GeiserX/radares-anunciados/releases), check its signing certificate against the fingerprint in [docs/ANDROID.md](docs/ANDROID.md#verifying-a-download), and install it. The app then asks for three permissions:
 
 1. Location, precise. Then "Allow all the time" on the settings page the app opens: the drive starts with the app closed, which Android allows only with background location.
 2. Notifications, for the warning banner.
 3. Physical activity, so Android tells the app when you get into a car.
+
+Android 8 and 9 ask only for the location: there it also covers the closed app, and the other two need no question.
 
 An APK installed this way speaks every warning through the car speakers when the phone is on Android Auto. The banner on the Android Auto screen and the app's radar screen in the car appear only when the app is installed from Google Play; [docs/ANDROID-AUTO.md](docs/ANDROID-AUTO.md) explains why.
 

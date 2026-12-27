@@ -14,6 +14,8 @@ data class HealthInputs(
     val coarseLocation: Boolean = false,
     // Ubicación siempre
     val backgroundLocation: Boolean = false,
+    /** False before Android 10, where the location permission has no "all the time" option to choose. */
+    val backgroundAskedApart: Boolean = true,
     // Reconocimiento de actividad
     val activityRecognition: Boolean = false,
     // Notificaciones

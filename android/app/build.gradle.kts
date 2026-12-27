@@ -17,7 +17,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.geiserx.radares"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 36
         versionCode = (findProperty("VERSION_CODE") as String).toInt()
         versionName = findProperty("VERSION_NAME") as String

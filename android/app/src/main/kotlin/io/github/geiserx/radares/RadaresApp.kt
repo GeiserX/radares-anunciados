@@ -11,7 +11,8 @@ import io.github.geiserx.radares.feed.FeedRefreshWorker
 import io.github.geiserx.radares.surfaces.Notifier
 import java.util.concurrent.Executors
 
-class RadaresApp : Application() {
+// Open for OldAndroidTest, which starts WorkManager by hand first.
+open class RadaresApp : Application() {
     lateinit var graph: AppGraph
         private set
 
