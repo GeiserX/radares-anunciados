@@ -41,4 +41,12 @@ class ReleaseManifestTest {
             assertFalse(release.contains(it), it)
         }
     }
+
+    @Test
+    fun android8And9GetThePlayServicesActivityPermissionAndLaterOnesDoNot() {
+        val release = merged("release").readText()
+        assertTrue(release.contains("android:minSdkVersion=\"26\""))
+        val permission = Regex("<uses-permission[^>]*com\\.google\\.android\\.gms\\.permission\\.ACTIVITY_RECOGNITION[^>]*>").find(release)
+        assertTrue(permission?.value.orEmpty().contains("android:maxSdkVersion=\"28\""), "$permission")
+    }
 }

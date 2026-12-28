@@ -53,6 +53,21 @@ background, so without it no drive starts with the phone in a pocket. The fence 
 `ACTIVITY_RECOGNITION` is optional: without it only the fence wakes the app, and the first warning comes later in
 the drive. Estado shows it amber.
 
+### Android 8 and 9
+
+The app runs from Android 8.0 (API 26). Android 10 made the background location and the physical activity runtime
+permissions of their own; before it neither exists, and asking for them always answers "denied".
+[`WakePermissions`](../android/app/src/main/kotlin/io/github/geiserx/radares/drive/WakePermissions.kt) says which
+permission counts on each version:
+
+| | Android 8 and 9 | Android 10 and later |
+|---|---|---|
+| Position from the background | `ACCESS_FINE_LOCATION` | `ACCESS_BACKGROUND_LOCATION` |
+| Activity transitions | `com.google.android.gms.permission.ACTIVITY_RECOGNITION`, granted at install | `ACTIVITY_RECOGNITION` |
+
+So onboarding there has two screens, the welcome and the location. The location screen says that the app also uses the
+position while it is closed, because that one permission covers both.
+
 ## Voice and notifications
 
 Each warning goes to two places at once, with the iOS rules ([AlertDispatcher.swift](../App/Sources/Surfaces/AlertDispatcher.swift)):
@@ -88,13 +103,13 @@ Twelve rows, each ok, amber or red, with a short fix text on the red ones:
 | Row | Red or amber when |
 |---|---|
 | Ubicación precisa | red: no location permission, or approximate only |
-| Ubicación siempre | red: "Allow all the time" not chosen |
+| Ubicación siempre | red: "Allow all the time" not chosen (Android 8 and 9: no location permission) |
 | Reconocimiento de actividad | amber: physical activity permission refused |
 | Notificaciones | red: notifications off; amber: the `radares` channel lowered below high |
 | Valla de aparcamiento | red: the fence failed to register; amber: no drive has ended yet |
 | Transiciones | red: activity transitions failed to register; amber: not registered yet |
 | Datos | the shared feed rule: red with no data, older than 7 days, under 2,000 radars or 3 failed downloads in a row; amber older than 2 days |
-| Actualización en segundo plano | red: battery restricted for the app or the job not scheduled; amber: no run in 3 days |
+| Actualización en segundo plano | red: battery restricted for the app (readable from Android 9) or the job not scheduled; amber: no run in 3 days |
 | Voz | red: no Spanish voice; amber: the engine is still starting |
 | Android Auto | never red; amber when a car was connected but the warning cannot pop up |
 | Archivos | red: the app's files cannot be written |
@@ -141,9 +156,10 @@ and device transfer exclude every file. The event log and the pass ledger stay o
 exported and deleted from Estado.
 
 Permissions: `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `ACCESS_BACKGROUND_LOCATION`, `ACTIVITY_RECOGNITION`,
-`POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_LOCATION`, `RECEIVE_BOOT_COMPLETED`, `INTERNET`. The
-manifest removes the `WAKE_LOCK` that WorkManager would merge in (from Android 10 it runs on JobScheduler and needs
-none), and asks for no full-screen intent and no battery-optimisation exemption.
+`POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_LOCATION`, `RECEIVE_BOOT_COMPLETED`, `INTERNET`, and up
+to Android 9 `com.google.android.gms.permission.ACTIVITY_RECOGNITION`. The manifest removes the `WAKE_LOCK` that
+WorkManager would merge in: only its foreground-service workers take one, the app has none, and its jobs run on
+JobScheduler on every Android version. The app asks for no full-screen intent and no battery-optimisation exemption.
 
 ## What differs from iOS
 
@@ -167,12 +183,12 @@ android/
     src/debug/               DebugWakeReceiver (debug builds only)
     src/main/kotlin/io/github/geiserx/radares/
       RadaresApp.kt, AppGraph.kt
-      drive/                 WakeUps, the three receivers, DriveService, DriveController, LocationSource
+      drive/                 WakeUps, WakePermissions, the three receivers, DriveService, DriveController, LocationSource
       surfaces/              AlertDispatcher, Speaker, Notifier
       feed/                  FeedClient, FeedStore, FeedRepository, FeedRefreshWorker
       health/                AppLog, HealthInputs, HealthReport, HealthCollector, SelfTest
       ui/                    MainActivity, Theme, MapScreen, EstadoScreen, FuentesScreen, Onboarding
-    src/test/                JVM and Robolectric tests (SDK 34)
+    src/test/                JVM and Robolectric tests (SDK 34; OldAndroidTest at 26 and 28)
 ```
 
 ## Building and testing
@@ -189,7 +205,7 @@ fixture are skipped, as in `:core`, until the Kotlin port has the road rule); th
 (car extender, channel, one per pass), the drive rules (probe timeout, a stationary probe, motion start, walking,
 pause end and the probe after it, fence re-arm, a drive resumed after a process restart), the feed store and client (against a local HTTP server), the twelve Estado rows, onboarding, the
 release manifest, and the user-facing text. Robolectric runs at SDK 34 ([`robolectric.properties`](../android/app/src/test/resources/robolectric.properties))
-because SDK 36 needs JDK 21. The Android workflow runs all of it on every pull request.
+because SDK 36 needs JDK 21. `OldAndroidTest` runs at SDK 26 and 28. The Android workflow runs all of it on every pull request.
 
 `./gradlew :app:assembleRelease` without the `RADARES_*` variables gives an unsigned, minified APK; with all four
 (`RADARES_KEYSTORE_PATH`, `RADARES_KEYSTORE_PASSWORD`, `RADARES_KEY_ALIAS`, `RADARES_KEY_PASSWORD`) it is signed.
@@ -203,7 +219,7 @@ which a test checks), which starts the drive service through the same path:
 ```sh
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 for p in ACCESS_FINE_LOCATION ACCESS_BACKGROUND_LOCATION ACTIVITY_RECOGNITION POST_NOTIFICATIONS; do
-  adb shell pm grant io.github.geiserx.radares android.permission.$p
+  adb shell pm grant io.github.geiserx.radares android.permission.$p   # Android 8 and 9: only the first one exists
 done
 adb shell am broadcast -a io.github.geiserx.radares.DEBUG_WAKE --es reason in_vehicle \
   -n io.github.geiserx.radares/.drive.DebugWakeReceiver

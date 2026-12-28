@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- The in-vehicle / on-foot / still transitions that start and end a drive. -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <!-- The same before Android 10, where it is a permission of Google Play services granted at install. -->
+    <uses-permission
+        android:name="com.google.android.gms.permission.ACTIVITY_RECOGNITION"
+        android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
@@ -19,8 +23,8 @@
     <!-- The radar feed download, nothing else. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- WorkManager merges WAKE_LOCK in for its pre-Android 6 alarm scheduler. From Android 10 (minSdk 29) it
-         runs on JobScheduler, which holds the wake lock itself, so the app asks for none. -->
+    <!-- WorkManager merges WAKE_LOCK in for workers that run as a foreground service, and this app has none. Its
+         jobs run on JobScheduler on every Android version, which holds the wake lock itself. -->
     <uses-permission
         android:name="android.permission.WAKE_LOCK"
         tools:node="remove" />

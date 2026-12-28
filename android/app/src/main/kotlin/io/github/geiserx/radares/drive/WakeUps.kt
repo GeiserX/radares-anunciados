@@ -68,7 +68,7 @@ object WakeUps {
 
     @SuppressLint("MissingPermission")
     fun registerTransitions(context: Context) {
-        if (!granted(context, Manifest.permission.ACTIVITY_RECOGNITION)) {
+        if (!granted(context, WakePermissions.activityRecognition())) {
             record(context, KEY_TRANSITIONS_RESULT, KEY_TRANSITIONS_AT, "permission denied")
             return
         }
@@ -97,7 +97,7 @@ object WakeUps {
             // The earlier fence is replaced: nothing is registered until Play Services answers.
             remove(KEY_FENCE_RESULT)
         }
-        if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION) || !granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+        if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION) || !granted(context, WakePermissions.backgroundLocation())) {
             record(context, KEY_FENCE_RESULT, KEY_FENCE_AT, "permission denied")
             return
         }

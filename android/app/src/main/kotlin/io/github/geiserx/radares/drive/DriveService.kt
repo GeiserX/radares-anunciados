@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Handler
 import android.os.Looper
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -90,7 +91,7 @@ class DriveService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         // Within 5 s of startForegroundService, before anything else can fail.
         try {
-            startForeground(Notifier.DRIVE_ID, Notifier.driveNotification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            ServiceCompat.startForeground(this, Notifier.DRIVE_ID, Notifier.driveNotification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
         } catch (e: Exception) {
             // Background location revoked (Android 14 refuses the type) or a background-start restriction.
             RadaresApp.graph(this).log.note("foreground start refused: ${e.javaClass.simpleName}: ${e.message}")

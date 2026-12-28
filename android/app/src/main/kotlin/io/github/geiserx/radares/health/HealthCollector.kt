@@ -10,12 +10,14 @@ import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import io.github.geiserx.radares.AppGraph
 import io.github.geiserx.radares.core.health.LogEvent
+import io.github.geiserx.radares.drive.WakePermissions
 import io.github.geiserx.radares.drive.WakeUps
 import io.github.geiserx.radares.feed.FeedRefreshWorker
 import io.github.geiserx.radares.surfaces.Notifier
@@ -31,8 +33,9 @@ class HealthCollector(private val context: Context, private val graph: AppGraph)
             now = now,
             fineLocation = granted(Manifest.permission.ACCESS_FINE_LOCATION),
             coarseLocation = granted(Manifest.permission.ACCESS_COARSE_LOCATION),
-            backgroundLocation = granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
-            activityRecognition = granted(Manifest.permission.ACTIVITY_RECOGNITION),
+            backgroundLocation = granted(WakePermissions.backgroundLocation()),
+            backgroundAskedApart = WakePermissions.askedApart(),
+            activityRecognition = granted(WakePermissions.activityRecognition()),
             notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled(),
             radarChannelImportance = context.getSystemService(NotificationManager::class.java)
                 .getNotificationChannel(Notifier.CHANNEL_RADARES)?.importance,
@@ -43,7 +46,9 @@ class HealthCollector(private val context: Context, private val graph: AppGraph)
             feedConsecutiveFailures = meta.consecutiveFailures,
             refreshScheduled = refreshScheduled(),
             lastRefreshRun = graph.prefs.getLong(AppGraph.KEY_LAST_REFRESH_RUN, 0).takeIf { it > 0 }?.let(Instant::ofEpochMilli),
-            backgroundRestricted = context.getSystemService(ActivityManager::class.java).isBackgroundRestricted,
+            // Android 8 has the switch but no way to read it.
+            backgroundRestricted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                context.getSystemService(ActivityManager::class.java).isBackgroundRestricted,
             voiceReady = graph.speaker.voiceReady,
             voiceError = graph.speaker.lastError,
             carHostConnected = graph.carHostConnected.value,
