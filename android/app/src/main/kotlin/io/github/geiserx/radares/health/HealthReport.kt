@@ -76,7 +76,8 @@ private fun always(i: HealthInputs, t: Text): HealthRow {
         !i.backgroundAskedApart -> HealthRow(HealthIds.ALWAYS, HealthStatus.RED, title,
             t("Sin permiso de ubicación: en esta versión de Android un solo permiso vale también con la app cerrada",
                 "No location permission: on this Android version one permission also covers the closed app"),
-            HealthAction.OPEN_ONBOARDING)
+            // The row above asks again; after "don't ask again" only the settings can grant it.
+            HealthAction.OPEN_SETTINGS)
         else -> HealthRow(HealthIds.ALWAYS, HealthStatus.RED, title,
             t("Elige «Permitir todo el tiempo» en Ubicación: sin ello Android no deja empezar el viaje con la pantalla apagada",
                 "Choose \"Allow all the time\" under Location: without it Android does not let a drive start with the screen off"),

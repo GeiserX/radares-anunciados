@@ -100,6 +100,9 @@ class OldAndroidTest {
     @Test
     fun theDriveServiceGoesToTheForeground() {
         grantLocation()
+        // The application reads the feed on its own thread; without it the drive ends at once.
+        app.graph.installSnapshotIfNeeded()
+        app.graph.feed.loadIfNeeded()
         val service = Robolectric.buildService(DriveService::class.java, Intent().putExtra(DriveService.EXTRA_WAKE, Wake.InVehicle.wire)).create()
         assertEquals(Service.START_STICKY, service.get().onStartCommand(service.intent, 0, 1))
         assertNotNull(shadowOf(service.get()).lastForegroundNotification)
@@ -122,7 +125,7 @@ class OldAndroidTest {
     fun withoutTheLocationEstadoNamesNoOptionThisAndroidLacks() {
         val row = healthReport(HealthCollector(app, app.graph).collect()).single { it.id == HealthIds.ALWAYS }
         assertEquals(HealthStatus.RED, row.status)
-        assertEquals(HealthAction.OPEN_ONBOARDING, row.action)
+        assertEquals(HealthAction.OPEN_SETTINGS, row.action)
         assertFalse(row.detail, row.detail.contains("Permitir todo el tiempo"))
     }
 
