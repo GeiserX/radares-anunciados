@@ -160,5 +160,7 @@ class OldAndroidTest {
         WakeUps.prefs(app).edit().clear().commit()
         WakeUps.register(app)
         assertNotEquals(DENIED, result(WakeUps.KEY_TRANSITIONS_RESULT))
+        WakeUps.armFence(app, Coordinate(40.4, -3.7))
+        assertNotEquals(DENIED, result(WakeUps.KEY_FENCE_RESULT))
     }
 }
