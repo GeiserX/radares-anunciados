@@ -145,8 +145,16 @@ class ForegroundLocation(
     fun stop() {
         source.stop()
         main.removeCallbacks(expiry)
+        flushKnownAt()
         speeds = SpeedEstimator()
         fastFixes = 0
+    }
+
+    private fun flushKnownAt() {
+        val latest = validKnownAt() ?: return
+        if (savedAt == latest) return
+        savedAt = latest
+        prefs.edit { putLong(KEY_AT, latest.toEpochMilli()) }
     }
 
     /** One position without updates: the app came to the front, whatever tab it shows. */

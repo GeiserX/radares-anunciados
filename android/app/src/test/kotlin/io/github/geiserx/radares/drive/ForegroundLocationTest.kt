@@ -265,6 +265,25 @@ class ForegroundLocationTest {
     }
 
     @Test
+    fun stoppingFlushesStationaryTimestampSoOlderFixAfterRestartIsRejected() {
+        val other = Coordinate(37.98, -1.13)
+        val location = location()
+        location.start()
+        location.receive(fix(at = home)) // t=0
+        now = now.plusSeconds(50)
+        location.receive(fix(at = home)) // t=50, stationary (<50 m)
+        location.stop()
+        armed.clear()
+        fence = null
+
+        val restarted = location()
+        restarted.receive(fix(at = other, age = 20)) // t=30
+        assertNull("older fix from t=30 is rejected after stop() flushed t=50", restarted.fix.value)
+        assertEquals(home, restarted.lastKnown.value)
+        assertEquals(0, armed.size)
+    }
+
+    @Test
     fun aStoredTimestampInTheFutureDoesNotBlockLaterUpdates() {
         val oldPlace = Coordinate(37.98, -1.13)
         prefs.edit()
