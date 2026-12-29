@@ -24,6 +24,7 @@ class DriveServiceTest {
     private var now = Instant.parse("2026-10-07T08:00:00Z")
     private val events = RecordingEvents()
     private val fences = mutableListOf<Coordinate>()
+    private val fenceFixes = mutableListOf<Fix>()
     private var stops = 0
     private var ledgerWrites = 0
     private var inVehicle = false
@@ -34,7 +35,7 @@ class DriveServiceTest {
         sink = { _, _ -> },
         events = events,
         ledgerSaver = { ledgerWrites++ },
-        armFence = { fences += it },
+        armFence = { fences += it.coordinate; fenceFixes += it },
         stopService = { stops++ },
         recentInVehicle = { inVehicle },
     )
@@ -262,5 +263,17 @@ class DriveServiceTest {
         controller.replaceStore(RadarStore(listOf(radar)))
         for (i in 6..60) second(i, 15.0)
         assertEquals("new", controller.snapshot.next?.id)
+    }
+
+    @Test
+    fun endingADriveOnNoFixesPassesTheLastFixAcquisitionTimestampToArmFence() {
+        controller.onWake(Wake.Foreground)
+        second(1, 15.0)
+        val lastFixTime = now
+        // Ten minutes pass without another fix; the drive times out.
+        now = now.plusSeconds(601)
+        controller.onTick()
+        assertEquals(1, fenceFixes.size)
+        assertEquals(lastFixTime, fenceFixes.single().timestamp)
     }
 }

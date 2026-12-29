@@ -20,6 +20,7 @@ import android.graphics.Point
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -71,7 +72,6 @@ import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.phrasing.Phrasing
-import io.github.geiserx.radares.core.secondsSince
 import io.github.geiserx.radares.drive.LocationAccess
 import io.github.geiserx.radares.drive.WakeUps
 import kotlinx.coroutines.Dispatchers
@@ -121,7 +121,7 @@ private const val SPAIN_ZOOM = 6.0
 private const val STREET_ZOOM = 14.0
 
 /** Returning after this long in the background re-enables following even when Android kept the process alive. */
-internal const val RECENTRE_AFTER_SECONDS = 600.0
+internal const val RECENTRE_AFTER_MILLIS = 600_000L
 
 /** Tells a rotation (same process) from an app opened again after Android ended it. */
 private val PROCESS = System.nanoTime().toDouble()
@@ -134,7 +134,7 @@ class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, follo
     companion object {
         val saver: Saver<MapCamera, Any> = saver()
 
-        internal fun saver(clock: () -> Instant = Instant::now): Saver<MapCamera, Any> = listSaver(
+        internal fun saver(elapsedRealtime: () -> Long = SystemClock::elapsedRealtime): Saver<MapCamera, Any> = listSaver(
             save = {
                 listOf(
                     it.at?.latitude ?: Double.NaN,
@@ -142,7 +142,7 @@ class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, follo
                     it.zoom,
                     if (it.following) 1.0 else 0.0,
                     PROCESS,
-                    clock().toEpochMilli().toDouble(),
+                    elapsedRealtime().toDouble(),
                 )
             },
             restore = { saved ->
@@ -150,8 +150,8 @@ class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, follo
                 if (saved.size < 6 || saved[4] != PROCESS) {
                     MapCamera()
                 } else {
-                    val savedAt = Instant.ofEpochMilli(saved[5].toLong())
-                    if (clock().secondsSince(savedAt) >= RECENTRE_AFTER_SECONDS) {
+                    val savedAtMillis = saved[5].toLong()
+                    if (elapsedRealtime() - savedAtMillis >= RECENTRE_AFTER_MILLIS) {
                         MapCamera()
                     } else {
                         val lat = saved[0]
@@ -181,8 +181,8 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     /** The old place the map actually opened on or moved to; each one counts once. */
     private var known: Coordinate? = null
 
-    /** When the activity stopped; returning after a real absence re-enables following. */
-    private var stoppedAt: Instant? = null
+    /** Monotonic elapsedRealtime when the activity stopped; returning after a real absence re-enables following. */
+    private var stoppedAtMillis: Long? = null
 
     private class Drawn(val item: MapItem, val marker: Marker, val line: Polyline?)
 
@@ -260,14 +260,14 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
         if (live != null) centreOn(live.coordinate) else known?.let { jumpTo(it, streetZoom()) }
     }
 
-    internal fun onBackground(now: Instant = Instant.now()) {
-        stoppedAt = now
+    internal fun onBackground(nowMillis: Long = SystemClock.elapsedRealtime()) {
+        stoppedAtMillis = nowMillis
     }
 
-    internal fun onForeground(now: Instant = Instant.now()) {
-        val since = stoppedAt ?: return
-        stoppedAt = null
-        if (now.secondsSince(since) >= RECENTRE_AFTER_SECONDS) {
+    internal fun onForeground(nowMillis: Long = SystemClock.elapsedRealtime()) {
+        val since = stoppedAtMillis ?: return
+        stoppedAtMillis = null
+        if (nowMillis - since >= RECENTRE_AFTER_MILLIS) {
             camera.following = true
             centred = false
             (puck.fix?.coordinate ?: known)?.let { jumpTo(it, streetZoom()) }

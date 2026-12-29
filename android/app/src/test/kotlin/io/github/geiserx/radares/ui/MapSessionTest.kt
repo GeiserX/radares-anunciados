@@ -139,8 +139,8 @@ class MapSessionTest {
 
     @Test
     fun aRotationKeepsADraggedMapAndAnAppOpenedAgainDoesNot() {
-        var clock = Instant.parse("2026-10-23T10:00:00Z")
-        val saver = MapCamera.saver { clock }
+        var elapsedMillis = 10_000L
+        val saver = MapCamera.saver { elapsedMillis }
         val dragged = MapCamera(spain, 7.0, following = false)
         @Suppress("UNCHECKED_CAST")
         val saved = with(saver) { SaverScope { true }.save(dragged) } as List<Double>
@@ -152,7 +152,7 @@ class MapSessionTest {
         assertNull(reopened.at)
         assertTrue(reopened.following)
         // Same process but recreated after a long absence (e.g. scheduled dark mode or rotation hours later).
-        clock = clock.plusSeconds(601)
+        elapsedMillis += 601_000L
         val staleConfigChange = saver.restore(saved)!!
         assertNull(staleConfigChange.at)
         assertTrue(staleConfigChange.following)
@@ -174,18 +174,18 @@ class MapSessionTest {
 
     @Test
     fun returningAfterALongAbsenceReEnablesFollowingEvenInTheSameProcess() {
-        val t0 = Instant.parse("2026-10-23T10:00:00Z")
+        val t0 = 50_000L
         val session = session()
         session.showPosition(fix(zaragoza))
         session.map.overlayManager.onScroll(null, null, 5f, 5f, session.map)
         assertFalse(session.camera.following)
         // Short app switch keeps the drag.
         session.onBackground(t0)
-        session.onForeground(t0.plusSeconds(30))
+        session.onForeground(t0 + 30_000L)
         assertFalse(session.camera.following)
         // Long absence re-enables following and jumps to the next fix instead of animating across the map.
         session.onBackground(t0)
-        session.onForeground(t0.plusSeconds(601))
+        session.onForeground(t0 + 601_000L)
         assertTrue(session.camera.following)
         val murcia = Coordinate(37.98, -1.13)
         session.showPosition(fix(murcia))

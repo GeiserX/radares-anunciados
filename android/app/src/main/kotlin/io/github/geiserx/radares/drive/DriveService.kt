@@ -66,8 +66,8 @@ class DriveService : LifecycleService() {
             events = graph.log,
             ledgerSaver = { ledger -> io.execute { graph.ledger.save(ledger) } },
             armFence = {
-                WakeUps.armFence(this, it)
-                graph.location.remember(it)
+                WakeUps.armFence(this, it.coordinate)
+                graph.location.remember(it.coordinate, it.timestamp)
             },
             stopService = { main.post { stopSelf() } },
             recentInVehicle = { recentInVehicle(this) },

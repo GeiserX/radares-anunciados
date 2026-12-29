@@ -72,7 +72,7 @@ class DriveController(
     private val sink: EventSink,
     private val events: AppEvents,
     private val ledgerSaver: (PassLedger) -> Unit,
-    private val armFence: (Coordinate) -> Unit,
+    private val armFence: (Fix) -> Unit,
     private val stopService: () -> Unit,
     /** An IN_VEHICLE enter in the last Thresholds.motionWindowSeconds. */
     private val recentInVehicle: () -> Boolean,
@@ -377,7 +377,7 @@ class DriveController(
         }
         val firstFixAfterWakeS = if (wakeAt != null && firstFixAt != null) firstFixAt!!.secondsSince(wakeAt!!) else null
         events.driveEnded(fixes, maxGapSeconds, alerts, firstFixAfterWakeS, firstWarnAfterWakeM, hadLateAlert, why)
-        lastFix?.let { armFence(it.coordinate) }
+        lastFix?.let(armFence)
         snapshot = DriveSnapshot.empty(clock(), locale)
         onSnapshot(snapshot, false)
         this.engine = null
@@ -395,7 +395,7 @@ class DriveController(
 
     private fun finishProbe(result: String) {
         events.probe(result, probeMaxSpeed, secondsSinceWake())
-        lastFix?.let { armFence(it.coordinate) }
+        lastFix?.let(armFence)
         finish()
     }
 
