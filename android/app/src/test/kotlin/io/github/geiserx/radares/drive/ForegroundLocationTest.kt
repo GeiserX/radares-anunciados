@@ -7,9 +7,11 @@ package io.github.geiserx.radares.drive
 import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.google.android.gms.location.Priority
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -79,7 +81,39 @@ class ForegroundLocationTest {
         location.receive(fix(accuracy = 2000.0))
         assertEquals(home, location.fix.value?.coordinate)
         assertEquals(0, armed.size)
-        assertNull(location.lastKnown)
+        assertEquals("approximate location gives no better: the map opens there and not in Madrid", home, location.lastKnown.value)
+    }
+
+    @Test
+    fun aVagueFixReplacesTheKnownPlaceOnlyFromFurtherThanItsError() {
+        val location = location()
+        location.receive(fix())
+        now = now.plusSeconds(2)
+        location.receive(fix(Coordinate(41.66, -0.88), accuracy = 2000.0))
+        assertEquals("1.1 km away with a 2 km error", home, location.lastKnown.value)
+        now = now.plusSeconds(2)
+        val valencia = Coordinate(39.47, -0.38)
+        location.receive(fix(valencia, accuracy = 2000.0))
+        assertEquals(valencia, location.lastKnown.value)
+    }
+
+    @Test
+    fun aCachedLocationReplacesThePlaceOfAnEarlierVisitButNotALivePosition() {
+        prefs.edit().putLong(ForegroundLocation.KEY_LAT, 40.4.toRawBits()).putLong(ForegroundLocation.KEY_LON, (-3.7).toRawBits()).commit()
+        val location = location()
+        location.receive(fix(age = 3600))
+        assertEquals(home, location.lastKnown.value)
+        location.receive(fix())
+        location.receive(fix(Coordinate(39.47, -0.38), age = 600))
+        assertEquals("the live position is newer", home, location.lastKnown.value)
+    }
+
+    @Test
+    fun theRequestsAnswerIndoorsWithoutWaitingForGps() {
+        val updates = FusedPositionSource.updatesRequest()
+        assertFalse(updates.isWaitForAccurateLocation)
+        assertEquals(Priority.PRIORITY_HIGH_ACCURACY, updates.priority)
+        assertEquals(Priority.PRIORITY_BALANCED_POWER_ACCURACY, FusedPositionSource.currentRequest().priority)
     }
 
     @Test
@@ -88,13 +122,13 @@ class ForegroundLocationTest {
         location.receive(fix(age = 3600))
         assertNull(location.fix.value)
         assertEquals(0, armed.size)
-        assertEquals(home, location.lastKnown)
+        assertEquals(home, location.lastKnown.value)
     }
 
     @Test
     fun theLastPositionSurvivesTheProcess() {
         location().receive(fix())
-        assertEquals(home, location().lastKnown)
+        assertEquals(home, location().lastKnown.value)
     }
 
     @Test
@@ -141,7 +175,7 @@ class ForegroundLocationTest {
         assertEquals("still fresh", home, location.fix.value?.coordinate)
         idle(20)
         assertNull(location.fix.value)
-        assertEquals("the map still knows where to open", home, location.lastKnown)
+        assertEquals("the map still knows where to open", home, location.lastKnown.value)
         source.onFix!!(fix())
         assertEquals(home, location.fix.value?.coordinate)
         idle(130)

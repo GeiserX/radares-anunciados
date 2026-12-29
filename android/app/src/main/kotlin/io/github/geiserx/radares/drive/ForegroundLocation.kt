@@ -4,7 +4,7 @@
 // updates every two seconds while the map is shown. Nothing here runs with the app in the background. Three things
 // read it: the map (the blue dot and the nearest radar), the parked fence (armed from the first good fix, so the first
 // drive after install already has a fence to leave), and the drive start for a driver who opens the app already moving.
-// The last good position is kept on the phone, so the map opens there and not in Madrid.
+// The last position is kept on the phone, so the map opens there and not in Madrid.
 
 package io.github.geiserx.radares.drive
 
@@ -15,6 +15,7 @@ import android.location.Location
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.edit
+import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -49,7 +50,7 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
     override fun once(onFix: (Fix) -> Unit) = guarded("current location") {
         val deliver = { location: Location? -> if (location != null) onFix(FusedLocationSource.toFix(location, stationary = false)) }
         client.lastLocation.addOnSuccessListener { deliver(it) }
-        client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+        client.getCurrentLocation(currentRequest(), null)
             .addOnSuccessListener { deliver(it) }
             .addOnFailureListener { onFailure("current location: ${it.message}") }
     }
@@ -57,13 +58,12 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
     @SuppressLint("MissingPermission")
     override fun subscribe(onFix: (Fix) -> Unit) = guarded("foreground updates") {
         stop()
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L).setMinUpdateIntervalMillis(1000L).build()
         val cb = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) =
                 result.locations.forEach { onFix(FusedLocationSource.toFix(it, stationary = false)) }
         }
         callback = cb
-        client.requestLocationUpdates(request, cb, Looper.getMainLooper())
+        client.requestLocationUpdates(updatesRequest(), cb, Looper.getMainLooper())
             .addOnFailureListener { onFailure("foreground updates: ${it.message}") }
     }
 
@@ -77,6 +77,20 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
         block()
     } catch (e: SecurityException) {
         onFailure("$what: SecurityException: ${e.message}")
+    }
+
+    companion object {
+        /** Wi-Fi and cell towers answer indoors, where GPS may never do; the updates refine it. */
+        internal fun currentRequest(): CurrentLocationRequest = CurrentLocationRequest.Builder()
+            .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+            .setMaxUpdateAgeMillis(60_000L)
+            .build()
+
+        /** GPS accuracy when there is some, but a rough first fix is delivered and not held back. */
+        internal fun updatesRequest(): LocationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+            .setMinUpdateIntervalMillis(1000L)
+            .setWaitForAccurateLocation(false)
+            .build()
     }
 }
 
@@ -96,9 +110,10 @@ class ForegroundLocation(
     /** The newest fresh fix; null while locating. */
     val fix: StateFlow<Fix?> = current.asStateFlow()
 
-    /** The last good position ever known, for where the map opens; null on a new install. */
-    var lastKnown: Coordinate? = load()
-        private set
+    private val known = MutableStateFlow(load())
+
+    /** The last position ever known, for where the map opens; null on a new install until the phone gives one. */
+    val lastKnown: StateFlow<Coordinate?> = known.asStateFlow()
 
     private var speeds = SpeedEstimator()
     private var fastFixes = 0
@@ -146,12 +161,12 @@ class ForegroundLocation(
     internal fun receive(fix: Fix) {
         if (clock().secondsSince(fix.timestamp) > FRESH_SECONDS) {
             // The phone's cached location of an earlier hour: good enough to open the map on, not to call "here".
-            if (lastKnown == null) remember(fix.coordinate)
+            if (current.value == null) rememberPlace(fix)
             return
         }
         if (current.value?.timestamp?.isBefore(fix.timestamp) == false) return
         current.value = fix
-        if (fix.horizontalAccuracy <= GOOD_ACCURACY_M) remember(fix.coordinate)
+        rememberPlace(fix)
 
         val speed = speeds.speed(fix)
         if (driveOn()) {
@@ -185,9 +200,18 @@ class ForegroundLocation(
         armFence(here)
     }
 
+    /** A vague fix (approximate location gives no other) replaces the known place only when it is clearly somewhere else. */
+    private fun rememberPlace(fix: Fix) {
+        val place = known.value
+        if (fix.horizontalAccuracy > GOOD_ACCURACY_M && place != null &&
+            Geo.distance(place, fix.coordinate) <= fix.horizontalAccuracy
+        ) return
+        remember(fix.coordinate)
+    }
+
     fun remember(at: Coordinate) {
-        lastKnown?.let { if (Geo.distance(it, at) < REMEMBER_STEP_M) return }
-        lastKnown = at
+        known.value?.let { if (Geo.distance(it, at) < REMEMBER_STEP_M) return }
+        known.value = at
         prefs.edit {
             putLong(KEY_LAT, at.latitude.toRawBits())
             putLong(KEY_LON, at.longitude.toRawBits())
