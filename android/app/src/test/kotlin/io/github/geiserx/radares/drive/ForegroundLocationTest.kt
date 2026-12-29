@@ -221,4 +221,31 @@ class ForegroundLocationTest {
         WakeUps.armFence(context, Coordinate(41.70, -0.88))
         assertNull("an earlier success says nothing about the new fence", WakeUps.armedFence(context))
     }
+
+    @Test
+    fun anOlderCachedFixNeverOverwritesANewerRememberedPosition() {
+        val newer = Coordinate(41.65, -0.89)
+        val older = Coordinate(37.98, -1.13)
+        val location = location()
+        location.receive(fix(at = newer, age = 300))
+        assertEquals(newer, location.lastKnown.value)
+        location.receive(fix(at = older, age = 600))
+        assertEquals("reverse delivery keeps the newer cached place", newer, location.lastKnown.value)
+
+        // Survives restart via preferences too.
+        val restarted = location()
+        restarted.receive(fix(at = older, age = 600))
+        assertEquals("restored timestamp rejects older cached delivery", newer, restarted.lastKnown.value)
+    }
+
+    @Test
+    fun aRoughFixInsideAFreshGpsFixErrorCircleDoesNotMoveTheDot() {
+        val location = location()
+        location.receive(fix(at = home, accuracy = 8.0))
+        assertEquals(home, location.fix.value?.coordinate)
+        now = now.plusSeconds(5)
+        val rough = Coordinate(41.652, -0.892) // ~1 km away, inside 1500 m error circle
+        location.receive(fix(at = rough, accuracy = 1500.0))
+        assertEquals("rough balanced fix does not yank the dot", home, location.fix.value?.coordinate)
+    }
 }

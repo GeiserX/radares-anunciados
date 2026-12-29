@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.flowWithLifecycle
@@ -70,6 +71,7 @@ import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.phrasing.Phrasing
+import io.github.geiserx.radares.core.secondsSince
 import io.github.geiserx.radares.drive.LocationAccess
 import io.github.geiserx.radares.drive.WakeUps
 import kotlinx.coroutines.Dispatchers
@@ -118,6 +120,9 @@ private const val SPAIN_ZOOM = 6.0
 /** Close enough to tell one road from the next. */
 private const val STREET_ZOOM = 14.0
 
+/** Returning after this long in the background re-enables following even when Android kept the process alive. */
+internal const val RECENTRE_AFTER_SECONDS = 600.0
+
 /** Tells a rotation (same process) from an app opened again after Android ended it. */
 private val PROCESS = System.nanoTime().toDouble()
 
@@ -129,9 +134,15 @@ class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, follo
     companion object {
         val saver: Saver<MapCamera, Any> = listSaver(
             save = { listOf(it.at?.latitude ?: Double.NaN, it.at?.longitude ?: Double.NaN, it.zoom, if (it.following) 1.0 else 0.0, PROCESS) },
-            restore = { (lat, lon, zoom, following, process) ->
-                // An app opened again starts at the position, not where a finger left the map the day before.
-                if (process != PROCESS) MapCamera() else MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), zoom, following == 1.0)
+            restore = { saved ->
+                // An app opened again (or restored from 0.1.6's 4-element state) starts at the position, not an old drag.
+                if (saved.size < 5 || saved[4] != PROCESS) {
+                    MapCamera()
+                } else {
+                    val lat = saved[0]
+                    val lon = saved[1]
+                    MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), saved[2], saved[3] == 1.0)
+                }
             },
         )
     }
@@ -151,8 +162,11 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     /** Before the first position the map shows an old place or all of Spain; the first one jumps, the rest glide. */
     private var centred = false
 
-    /** The old place the map opened on or moved to; each one counts once. */
-    private var known = opensAt
+    /** The old place the map actually opened on or moved to; each one counts once. */
+    private var known: Coordinate? = null
+
+    /** When the activity stopped; returning after a real absence re-enables following. */
+    private var stoppedAt: Instant? = null
 
     private class Drawn(val item: MapItem, val marker: Marker, val line: Polyline?)
 
@@ -166,6 +180,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
         if (camera.at == null && opensAt != null) {
             camera.at = opensAt
             camera.zoom = STREET_ZOOM
+            known = opensAt
         }
         map = MapView(context).apply {
             // The view leaves the window with the tab and comes back with it; `close` is the real end.
@@ -225,7 +240,22 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
 
     fun recentre() {
         camera.following = true
-        puck.fix?.let { centreOn(it.coordinate) }
+        val live = puck.fix
+        if (live != null) centreOn(live.coordinate) else known?.let { jumpTo(it, streetZoom()) }
+    }
+
+    internal fun onBackground(now: Instant = Instant.now()) {
+        stoppedAt = now
+    }
+
+    internal fun onForeground(now: Instant = Instant.now()) {
+        val since = stoppedAt ?: return
+        stoppedAt = null
+        if (now.secondsSince(since) >= RECENTRE_AFTER_SECONDS) {
+            camera.following = true
+            centred = false
+            known?.let { jumpTo(it, streetZoom()) }
+        }
     }
 
     private fun centreOn(at: Coordinate) {
@@ -345,11 +375,25 @@ private class PuckOverlay(private val density: Float, private val onDrag: () -> 
 @Composable
 fun rememberMapSession(graph: AppGraph): MapSession {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val camera = rememberSaveable(saver = MapCamera.saver) { MapCamera() }
     val session = remember {
         MapSession(context, camera, opensAt = graph.location.lastKnown.value ?: WakeUps.parkedPosition(context))
     }
-    DisposableEffect(session) { onDispose { session.close() } }
+    DisposableEffect(session, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> session.onBackground()
+                Lifecycle.Event.ON_START -> session.onForeground()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            session.close()
+        }
+    }
     return session
 }
 

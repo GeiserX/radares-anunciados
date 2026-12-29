@@ -111,6 +111,7 @@ class ForegroundLocation(
     val fix: StateFlow<Fix?> = current.asStateFlow()
 
     private val known = MutableStateFlow(load())
+    private var knownAt: Instant? = loadAt()
 
     /** The last position ever known, for where the map opens; null on a new install until the phone gives one. */
     val lastKnown: StateFlow<Coordinate?> = known.asStateFlow()
@@ -164,7 +165,16 @@ class ForegroundLocation(
             if (current.value == null) rememberPlace(fix)
             return
         }
-        if (current.value?.timestamp?.isBefore(fix.timestamp) == false) return
+        val prev = current.value
+        if (prev != null) {
+            if (!prev.timestamp.isBefore(fix.timestamp)) return
+            // Do not let a rough balanced/cell fix pull the dot away from a fresh, tighter GPS fix inside its error circle.
+            if (clock().secondsSince(prev.timestamp) <= FRESH_SECONDS &&
+                fix.horizontalAccuracy > GOOD_ACCURACY_M &&
+                prev.horizontalAccuracy < fix.horizontalAccuracy &&
+                Geo.distance(prev.coordinate, fix.coordinate) <= fix.horizontalAccuracy
+            ) return
+        }
         current.value = fix
         rememberPlace(fix)
 
@@ -202,19 +212,28 @@ class ForegroundLocation(
 
     /** A vague fix (approximate location gives no other) replaces the known place only when it is clearly somewhere else. */
     private fun rememberPlace(fix: Fix) {
+        // Never let an older cached fix overwrite a newer remembered position.
+        knownAt?.let { if (fix.timestamp.isBefore(it)) return }
         val place = known.value
         if (fix.horizontalAccuracy > GOOD_ACCURACY_M && place != null &&
             Geo.distance(place, fix.coordinate) <= fix.horizontalAccuracy
         ) return
-        remember(fix.coordinate)
+        remember(fix.coordinate, fix.timestamp)
     }
 
-    fun remember(at: Coordinate) {
-        known.value?.let { if (Geo.distance(it, at) < REMEMBER_STEP_M) return }
-        known.value = at
+    fun remember(at: Coordinate, timestamp: Instant = clock()) {
+        knownAt?.let { if (timestamp.isBefore(it)) return }
+        val newerTime = knownAt == null || timestamp.isAfter(knownAt)
+        val moved = known.value == null || Geo.distance(known.value!!, at) >= REMEMBER_STEP_M
+        if (!moved && !newerTime) return
+        if (moved) known.value = at
+        if (newerTime) knownAt = timestamp
         prefs.edit {
-            putLong(KEY_LAT, at.latitude.toRawBits())
-            putLong(KEY_LON, at.longitude.toRawBits())
+            if (moved) {
+                putLong(KEY_LAT, at.latitude.toRawBits())
+                putLong(KEY_LON, at.longitude.toRawBits())
+            }
+            if (newerTime) putLong(KEY_AT, timestamp.toEpochMilli())
         }
     }
 
@@ -223,9 +242,13 @@ class ForegroundLocation(
         return Coordinate(Double.fromBits(prefs.getLong(KEY_LAT, 0)), Double.fromBits(prefs.getLong(KEY_LON, 0)))
     }
 
+    private fun loadAt(): Instant? =
+        if (prefs.contains(KEY_AT)) Instant.ofEpochMilli(prefs.getLong(KEY_AT, 0)) else null
+
     companion object {
         const val KEY_LAT = "location.lastLat"
         const val KEY_LON = "location.lastLon"
+        const val KEY_AT = "location.lastAt"
 
         /** An older fix is a memory, not a position. */
         const val FRESH_SECONDS = 120.0

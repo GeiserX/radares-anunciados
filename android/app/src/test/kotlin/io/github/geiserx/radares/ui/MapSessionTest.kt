@@ -148,6 +148,41 @@ class MapSessionTest {
         val reopened = MapCamera.saver.restore(saved.dropLast(1) + -1.0)!!
         assertNull(reopened.at)
         assertTrue(reopened.following)
+        // Legacy 0.1.6 saved state has only four elements: never crash on upgrade.
+        val legacy = MapCamera.saver.restore(saved.take(4))!!
+        assertNull(legacy.at)
+        assertTrue(legacy.following)
+    }
+
+    @Test
+    fun aRotatedFollowingCameraStillMovesToANewerKnownPosition() {
+        val oldPlace = Coordinate(37.98, -1.13)
+        val camera = MapCamera(oldPlace, 14.0, following = true)
+        val session = session(camera, opensAt = zaragoza)
+        assertLooksAt(oldPlace, session)
+        session.showKnownPosition(zaragoza)
+        assertLooksAt(zaragoza, session)
+    }
+
+    @Test
+    fun returningAfterALongAbsenceReEnablesFollowingEvenInTheSameProcess() {
+        val t0 = Instant.parse("2026-10-23T10:00:00Z")
+        val session = session()
+        session.showPosition(fix(zaragoza))
+        session.map.overlayManager.onScroll(null, null, 5f, 5f, session.map)
+        assertFalse(session.camera.following)
+        // Short app switch keeps the drag.
+        session.onBackground(t0)
+        session.onForeground(t0.plusSeconds(30))
+        assertFalse(session.camera.following)
+        // Long absence re-enables following and jumps to the next fix instead of animating across the map.
+        session.onBackground(t0)
+        session.onForeground(t0.plusSeconds(601))
+        assertTrue(session.camera.following)
+        val murcia = Coordinate(37.98, -1.13)
+        session.showPosition(fix(murcia))
+        assertFalse("first fix after a long absence jumps cleanly", session.map.isAnimating)
+        assertLooksAt(murcia, session)
     }
 
     @Test
