@@ -132,16 +132,32 @@ class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, follo
     var following by mutableStateOf(following)
 
     companion object {
-        val saver: Saver<MapCamera, Any> = listSaver(
-            save = { listOf(it.at?.latitude ?: Double.NaN, it.at?.longitude ?: Double.NaN, it.zoom, if (it.following) 1.0 else 0.0, PROCESS) },
+        val saver: Saver<MapCamera, Any> = saver()
+
+        internal fun saver(clock: () -> Instant = Instant::now): Saver<MapCamera, Any> = listSaver(
+            save = {
+                listOf(
+                    it.at?.latitude ?: Double.NaN,
+                    it.at?.longitude ?: Double.NaN,
+                    it.zoom,
+                    if (it.following) 1.0 else 0.0,
+                    PROCESS,
+                    clock().toEpochMilli().toDouble(),
+                )
+            },
             restore = { saved ->
-                // An app opened again (or restored from 0.1.6's 4-element state) starts at the position, not an old drag.
-                if (saved.size < 5 || saved[4] != PROCESS) {
+                // An app opened again (different process, legacy state, or config change after a long absence) starts at the position.
+                if (saved.size < 6 || saved[4] != PROCESS) {
                     MapCamera()
                 } else {
-                    val lat = saved[0]
-                    val lon = saved[1]
-                    MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), saved[2], saved[3] == 1.0)
+                    val savedAt = Instant.ofEpochMilli(saved[5].toLong())
+                    if (clock().secondsSince(savedAt) >= RECENTRE_AFTER_SECONDS) {
+                        MapCamera()
+                    } else {
+                        val lat = saved[0]
+                        val lon = saved[1]
+                        MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), saved[2], saved[3] == 1.0)
+                    }
                 }
             },
         )
@@ -254,7 +270,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
         if (now.secondsSince(since) >= RECENTRE_AFTER_SECONDS) {
             camera.following = true
             centred = false
-            known?.let { jumpTo(it, streetZoom()) }
+            (puck.fix?.coordinate ?: known)?.let { jumpTo(it, streetZoom()) }
         }
     }
 
@@ -459,7 +475,7 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (!session.camera.following && me != null) {
+            if (!session.camera.following && (me != null || lastKnown != null)) {
                 ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
             }
             MapCardView(

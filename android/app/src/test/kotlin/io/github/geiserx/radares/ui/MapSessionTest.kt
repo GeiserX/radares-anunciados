@@ -139,15 +139,23 @@ class MapSessionTest {
 
     @Test
     fun aRotationKeepsADraggedMapAndAnAppOpenedAgainDoesNot() {
+        var clock = Instant.parse("2026-10-23T10:00:00Z")
+        val saver = MapCamera.saver { clock }
         val dragged = MapCamera(spain, 7.0, following = false)
         @Suppress("UNCHECKED_CAST")
-        val saved = with(MapCamera.saver) { SaverScope { true }.save(dragged) } as List<Double>
-        val rotated = MapCamera.saver.restore(saved)!!
+        val saved = with(saver) { SaverScope { true }.save(dragged) } as List<Double>
+        val rotated = saver.restore(saved)!!
         assertEquals(spain, rotated.at)
         assertFalse(rotated.following)
-        val reopened = MapCamera.saver.restore(saved.dropLast(1) + -1.0)!!
+        val differentProcess = saved.toMutableList().apply { this[4] = -1.0 }
+        val reopened = saver.restore(differentProcess)!!
         assertNull(reopened.at)
         assertTrue(reopened.following)
+        // Same process but recreated after a long absence (e.g. scheduled dark mode or rotation hours later).
+        clock = clock.plusSeconds(601)
+        val staleConfigChange = saver.restore(saved)!!
+        assertNull(staleConfigChange.at)
+        assertTrue(staleConfigChange.following)
         // Legacy 0.1.6 saved state has only four elements: never crash on upgrade.
         val legacy = MapCamera.saver.restore(saved.take(4))!!
         assertNull(legacy.at)

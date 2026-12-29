@@ -112,6 +112,7 @@ class ForegroundLocation(
 
     private val known = MutableStateFlow(load())
     private var knownAt: Instant? = loadAt()
+    private var savedAt: Instant? = knownAt
 
     /** The last position ever known, for where the map opens; null on a new install until the phone gives one. */
     val lastKnown: StateFlow<Coordinate?> = known.asStateFlow()
@@ -160,6 +161,7 @@ class ForegroundLocation(
     }
 
     internal fun receive(fix: Fix) {
+        validKnownAt()?.let { if (fix.timestamp.isBefore(it)) return }
         if (clock().secondsSince(fix.timestamp) > FRESH_SECONDS) {
             // The phone's cached location of an earlier hour: good enough to open the map on, not to call "here".
             if (current.value == null) rememberPlace(fix)
@@ -210,10 +212,13 @@ class ForegroundLocation(
         armFence(here)
     }
 
+    /** Ignores a stored timestamp ahead of the phone clock (e.g. after the clock was corrected backwards). */
+    private fun validKnownAt(): Instant? = knownAt?.takeIf { !it.isAfter(clock()) }
+
     /** A vague fix (approximate location gives no other) replaces the known place only when it is clearly somewhere else. */
     private fun rememberPlace(fix: Fix) {
         // Never let an older cached fix overwrite a newer remembered position.
-        knownAt?.let { if (fix.timestamp.isBefore(it)) return }
+        validKnownAt()?.let { if (fix.timestamp.isBefore(it)) return }
         val place = known.value
         if (fix.horizontalAccuracy > GOOD_ACCURACY_M && place != null &&
             Geo.distance(place, fix.coordinate) <= fix.horizontalAccuracy
@@ -222,18 +227,27 @@ class ForegroundLocation(
     }
 
     fun remember(at: Coordinate, timestamp: Instant = clock()) {
-        knownAt?.let { if (timestamp.isBefore(it)) return }
-        val newerTime = knownAt == null || timestamp.isAfter(knownAt)
+        val currentAt = validKnownAt()
+        if (currentAt != null && timestamp.isBefore(currentAt)) return
+        val newerTime = currentAt == null || timestamp.isAfter(currentAt)
         val moved = known.value == null || Geo.distance(known.value!!, at) >= REMEMBER_STEP_M
         if (!moved && !newerTime) return
         if (moved) known.value = at
         if (newerTime) knownAt = timestamp
+        val persistAt = newerTime && (
+            moved ||
+                savedAt == null ||
+                savedAt!!.isAfter(clock()) ||
+                timestamp.secondsSince(savedAt!!) >= REMEMBER_AT_STEP_SECONDS
+            )
+        if (!moved && !persistAt) return
+        if (persistAt) savedAt = timestamp
         prefs.edit {
             if (moved) {
                 putLong(KEY_LAT, at.latitude.toRawBits())
                 putLong(KEY_LON, at.longitude.toRawBits())
             }
-            if (newerTime) putLong(KEY_AT, timestamp.toEpochMilli())
+            if (persistAt) putLong(KEY_AT, timestamp.toEpochMilli())
         }
     }
 
@@ -254,6 +268,7 @@ class ForegroundLocation(
         const val FRESH_SECONDS = 120.0
         const val GOOD_ACCURACY_M = 100.0
         private const val REMEMBER_STEP_M = 50.0
+        private const val REMEMBER_AT_STEP_SECONDS = 60.0
         private const val EXPIRY_CHECK_MILLIS = 5_000L
 
         /** The wait after a fence registration, doubled each time it is found failed. */

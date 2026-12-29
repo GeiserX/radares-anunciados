@@ -248,4 +248,34 @@ class ForegroundLocationTest {
         location.receive(fix(at = rough, accuracy = 1500.0))
         assertEquals("rough balanced fix does not yank the dot", home, location.fix.value?.coordinate)
     }
+
+    @Test
+    fun anOlderFixInsideTheFreshWindowAfterRestartDoesNotMoveTheDotOrFence() {
+        val newer = Coordinate(41.65, -0.89)
+        val older = Coordinate(37.98, -1.13)
+        location().receive(fix(at = newer, age = 10))
+        armed.clear()
+        fence = null
+
+        val restarted = location()
+        restarted.receive(fix(at = older, age = 90))
+        assertNull("older cached fix does not publish a live dot", restarted.fix.value)
+        assertEquals("remembered place stays at newer fix", newer, restarted.lastKnown.value)
+        assertEquals("older cached fix does not move the parked fence", 0, armed.size)
+    }
+
+    @Test
+    fun aStoredTimestampInTheFutureDoesNotBlockLaterUpdates() {
+        val oldPlace = Coordinate(37.98, -1.13)
+        prefs.edit()
+            .putLong(ForegroundLocation.KEY_LAT, oldPlace.latitude.toRawBits())
+            .putLong(ForegroundLocation.KEY_LON, oldPlace.longitude.toRawBits())
+            .putLong(ForegroundLocation.KEY_AT, now.plusSeconds(3600).toEpochMilli())
+            .commit()
+        val location = location()
+        location.receive(fix(at = home))
+        assertEquals(home, location.fix.value?.coordinate)
+        assertEquals(home, location.lastKnown.value)
+        assertEquals(now.toEpochMilli(), prefs.getLong(ForegroundLocation.KEY_AT, 0))
+    }
 }
