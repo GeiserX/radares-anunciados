@@ -7,9 +7,11 @@ package io.github.geiserx.radares.drive
 import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.google.android.gms.location.Priority
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -79,7 +81,39 @@ class ForegroundLocationTest {
         location.receive(fix(accuracy = 2000.0))
         assertEquals(home, location.fix.value?.coordinate)
         assertEquals(0, armed.size)
-        assertNull(location.lastKnown)
+        assertEquals("approximate location gives no better: the map opens there and not in Madrid", home, location.lastKnown.value)
+    }
+
+    @Test
+    fun aVagueFixReplacesTheKnownPlaceOnlyFromFurtherThanItsError() {
+        val location = location()
+        location.receive(fix())
+        now = now.plusSeconds(2)
+        location.receive(fix(Coordinate(41.66, -0.88), accuracy = 2000.0))
+        assertEquals("1.1 km away with a 2 km error", home, location.lastKnown.value)
+        now = now.plusSeconds(2)
+        val valencia = Coordinate(39.47, -0.38)
+        location.receive(fix(valencia, accuracy = 2000.0))
+        assertEquals(valencia, location.lastKnown.value)
+    }
+
+    @Test
+    fun aCachedLocationReplacesThePlaceOfAnEarlierVisitButNotALivePosition() {
+        prefs.edit().putLong(ForegroundLocation.KEY_LAT, 40.4.toRawBits()).putLong(ForegroundLocation.KEY_LON, (-3.7).toRawBits()).commit()
+        val location = location()
+        location.receive(fix(age = 3600))
+        assertEquals(home, location.lastKnown.value)
+        location.receive(fix())
+        location.receive(fix(Coordinate(39.47, -0.38), age = 600))
+        assertEquals("the live position is newer", home, location.lastKnown.value)
+    }
+
+    @Test
+    fun theRequestsAnswerIndoorsWithoutWaitingForGps() {
+        val updates = FusedPositionSource.updatesRequest()
+        assertFalse(updates.isWaitForAccurateLocation)
+        assertEquals(Priority.PRIORITY_HIGH_ACCURACY, updates.priority)
+        assertEquals(Priority.PRIORITY_BALANCED_POWER_ACCURACY, FusedPositionSource.currentRequest().priority)
     }
 
     @Test
@@ -88,13 +122,13 @@ class ForegroundLocationTest {
         location.receive(fix(age = 3600))
         assertNull(location.fix.value)
         assertEquals(0, armed.size)
-        assertEquals(home, location.lastKnown)
+        assertEquals(home, location.lastKnown.value)
     }
 
     @Test
     fun theLastPositionSurvivesTheProcess() {
         location().receive(fix())
-        assertEquals(home, location().lastKnown)
+        assertEquals(home, location().lastKnown.value)
     }
 
     @Test
@@ -141,7 +175,7 @@ class ForegroundLocationTest {
         assertEquals("still fresh", home, location.fix.value?.coordinate)
         idle(20)
         assertNull(location.fix.value)
-        assertEquals("the map still knows where to open", home, location.lastKnown)
+        assertEquals("the map still knows where to open", home, location.lastKnown.value)
         source.onFix!!(fix())
         assertEquals(home, location.fix.value?.coordinate)
         idle(130)
@@ -186,5 +220,81 @@ class ForegroundLocationTest {
         assertEquals(home, WakeUps.armedFence(context))
         WakeUps.armFence(context, Coordinate(41.70, -0.88))
         assertNull("an earlier success says nothing about the new fence", WakeUps.armedFence(context))
+    }
+
+    @Test
+    fun anOlderCachedFixNeverOverwritesANewerRememberedPosition() {
+        val newer = Coordinate(41.65, -0.89)
+        val older = Coordinate(37.98, -1.13)
+        val location = location()
+        location.receive(fix(at = newer, age = 300))
+        assertEquals(newer, location.lastKnown.value)
+        location.receive(fix(at = older, age = 600))
+        assertEquals("reverse delivery keeps the newer cached place", newer, location.lastKnown.value)
+
+        // Survives restart via preferences too.
+        val restarted = location()
+        restarted.receive(fix(at = older, age = 600))
+        assertEquals("restored timestamp rejects older cached delivery", newer, restarted.lastKnown.value)
+    }
+
+    @Test
+    fun aRoughFixInsideAFreshGpsFixErrorCircleDoesNotMoveTheDot() {
+        val location = location()
+        location.receive(fix(at = home, accuracy = 8.0))
+        assertEquals(home, location.fix.value?.coordinate)
+        now = now.plusSeconds(5)
+        val rough = Coordinate(41.652, -0.892) // ~1 km away, inside 1500 m error circle
+        location.receive(fix(at = rough, accuracy = 1500.0))
+        assertEquals("rough balanced fix does not yank the dot", home, location.fix.value?.coordinate)
+    }
+
+    @Test
+    fun anOlderFixInsideTheFreshWindowAfterRestartDoesNotMoveTheDotOrFence() {
+        val newer = Coordinate(41.65, -0.89)
+        val older = Coordinate(37.98, -1.13)
+        location().receive(fix(at = newer, age = 10))
+        armed.clear()
+        fence = null
+
+        val restarted = location()
+        restarted.receive(fix(at = older, age = 90))
+        assertNull("older cached fix does not publish a live dot", restarted.fix.value)
+        assertEquals("remembered place stays at newer fix", newer, restarted.lastKnown.value)
+        assertEquals("older cached fix does not move the parked fence", 0, armed.size)
+    }
+
+    @Test
+    fun stoppingFlushesStationaryTimestampSoOlderFixAfterRestartIsRejected() {
+        val other = Coordinate(37.98, -1.13)
+        val location = location()
+        location.start()
+        location.receive(fix(at = home)) // t=0
+        now = now.plusSeconds(50)
+        location.receive(fix(at = home)) // t=50, stationary (<50 m)
+        location.stop()
+        armed.clear()
+        fence = null
+
+        val restarted = location()
+        restarted.receive(fix(at = other, age = 20)) // t=30
+        assertNull("older fix from t=30 is rejected after stop() flushed t=50", restarted.fix.value)
+        assertEquals(home, restarted.lastKnown.value)
+        assertEquals(0, armed.size)
+    }
+
+    @Test
+    fun aStoredTimestampInTheFutureDoesNotBlockLaterUpdates() {
+        val oldPlace = Coordinate(37.98, -1.13)
+        prefs.edit()
+            .putLong(ForegroundLocation.KEY_LAT, oldPlace.latitude.toRawBits())
+            .putLong(ForegroundLocation.KEY_LON, oldPlace.longitude.toRawBits())
+            .putLong(ForegroundLocation.KEY_AT, now.plusSeconds(3600).toEpochMilli())
+            .commit()
+        val location = location()
+        location.receive(fix(at = home))
+        assertEquals(home, location.fix.value?.coordinate)
+        assertEquals(home, location.lastKnown.value)
+        assertEquals(now.toEpochMilli(), prefs.getLong(ForegroundLocation.KEY_AT, 0))
     }
 }

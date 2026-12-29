@@ -4,7 +4,7 @@
 // updates every two seconds while the map is shown. Nothing here runs with the app in the background. Three things
 // read it: the map (the blue dot and the nearest radar), the parked fence (armed from the first good fix, so the first
 // drive after install already has a fence to leave), and the drive start for a driver who opens the app already moving.
-// The last good position is kept on the phone, so the map opens there and not in Madrid.
+// The last position is kept on the phone, so the map opens there and not in Madrid.
 
 package io.github.geiserx.radares.drive
 
@@ -15,6 +15,7 @@ import android.location.Location
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.edit
+import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -49,7 +50,7 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
     override fun once(onFix: (Fix) -> Unit) = guarded("current location") {
         val deliver = { location: Location? -> if (location != null) onFix(FusedLocationSource.toFix(location, stationary = false)) }
         client.lastLocation.addOnSuccessListener { deliver(it) }
-        client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+        client.getCurrentLocation(currentRequest(), null)
             .addOnSuccessListener { deliver(it) }
             .addOnFailureListener { onFailure("current location: ${it.message}") }
     }
@@ -57,13 +58,12 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
     @SuppressLint("MissingPermission")
     override fun subscribe(onFix: (Fix) -> Unit) = guarded("foreground updates") {
         stop()
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L).setMinUpdateIntervalMillis(1000L).build()
         val cb = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) =
                 result.locations.forEach { onFix(FusedLocationSource.toFix(it, stationary = false)) }
         }
         callback = cb
-        client.requestLocationUpdates(request, cb, Looper.getMainLooper())
+        client.requestLocationUpdates(updatesRequest(), cb, Looper.getMainLooper())
             .addOnFailureListener { onFailure("foreground updates: ${it.message}") }
     }
 
@@ -77,6 +77,20 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
         block()
     } catch (e: SecurityException) {
         onFailure("$what: SecurityException: ${e.message}")
+    }
+
+    companion object {
+        /** Wi-Fi and cell towers answer indoors, where GPS may never do; the updates refine it. */
+        internal fun currentRequest(): CurrentLocationRequest = CurrentLocationRequest.Builder()
+            .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+            .setMaxUpdateAgeMillis(60_000L)
+            .build()
+
+        /** GPS accuracy when there is some, but a rough first fix is delivered and not held back. */
+        internal fun updatesRequest(): LocationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+            .setMinUpdateIntervalMillis(1000L)
+            .setWaitForAccurateLocation(false)
+            .build()
     }
 }
 
@@ -96,9 +110,12 @@ class ForegroundLocation(
     /** The newest fresh fix; null while locating. */
     val fix: StateFlow<Fix?> = current.asStateFlow()
 
-    /** The last good position ever known, for where the map opens; null on a new install. */
-    var lastKnown: Coordinate? = load()
-        private set
+    private val known = MutableStateFlow(load())
+    private var knownAt: Instant? = loadAt()
+    private var savedAt: Instant? = knownAt
+
+    /** The last position ever known, for where the map opens; null on a new install until the phone gives one. */
+    val lastKnown: StateFlow<Coordinate?> = known.asStateFlow()
 
     private var speeds = SpeedEstimator()
     private var fastFixes = 0
@@ -128,8 +145,16 @@ class ForegroundLocation(
     fun stop() {
         source.stop()
         main.removeCallbacks(expiry)
+        flushKnownAt()
         speeds = SpeedEstimator()
         fastFixes = 0
+    }
+
+    private fun flushKnownAt() {
+        val latest = validKnownAt() ?: return
+        if (savedAt == latest) return
+        savedAt = latest
+        prefs.edit { putLong(KEY_AT, latest.toEpochMilli()) }
     }
 
     /** One position without updates: the app came to the front, whatever tab it shows. */
@@ -144,14 +169,24 @@ class ForegroundLocation(
     }
 
     internal fun receive(fix: Fix) {
+        validKnownAt()?.let { if (fix.timestamp.isBefore(it)) return }
         if (clock().secondsSince(fix.timestamp) > FRESH_SECONDS) {
             // The phone's cached location of an earlier hour: good enough to open the map on, not to call "here".
-            if (lastKnown == null) remember(fix.coordinate)
+            if (current.value == null) rememberPlace(fix)
             return
         }
-        if (current.value?.timestamp?.isBefore(fix.timestamp) == false) return
+        val prev = current.value
+        if (prev != null) {
+            if (!prev.timestamp.isBefore(fix.timestamp)) return
+            // Do not let a rough balanced/cell fix pull the dot away from a fresh, tighter GPS fix inside its error circle.
+            if (clock().secondsSince(prev.timestamp) <= FRESH_SECONDS &&
+                fix.horizontalAccuracy > GOOD_ACCURACY_M &&
+                prev.horizontalAccuracy < fix.horizontalAccuracy &&
+                Geo.distance(prev.coordinate, fix.coordinate) <= fix.horizontalAccuracy
+            ) return
+        }
         current.value = fix
-        if (fix.horizontalAccuracy <= GOOD_ACCURACY_M) remember(fix.coordinate)
+        rememberPlace(fix)
 
         val speed = speeds.speed(fix)
         if (driveOn()) {
@@ -185,12 +220,42 @@ class ForegroundLocation(
         armFence(here)
     }
 
-    fun remember(at: Coordinate) {
-        lastKnown?.let { if (Geo.distance(it, at) < REMEMBER_STEP_M) return }
-        lastKnown = at
+    /** Ignores a stored timestamp ahead of the phone clock (e.g. after the clock was corrected backwards). */
+    private fun validKnownAt(): Instant? = knownAt?.takeIf { !it.isAfter(clock()) }
+
+    /** A vague fix (approximate location gives no other) replaces the known place only when it is clearly somewhere else. */
+    private fun rememberPlace(fix: Fix) {
+        // Never let an older cached fix overwrite a newer remembered position.
+        validKnownAt()?.let { if (fix.timestamp.isBefore(it)) return }
+        val place = known.value
+        if (fix.horizontalAccuracy > GOOD_ACCURACY_M && place != null &&
+            Geo.distance(place, fix.coordinate) <= fix.horizontalAccuracy
+        ) return
+        remember(fix.coordinate, fix.timestamp)
+    }
+
+    fun remember(at: Coordinate, timestamp: Instant = clock()) {
+        val currentAt = validKnownAt()
+        if (currentAt != null && timestamp.isBefore(currentAt)) return
+        val newerTime = currentAt == null || timestamp.isAfter(currentAt)
+        val moved = known.value == null || Geo.distance(known.value!!, at) >= REMEMBER_STEP_M
+        if (!moved && !newerTime) return
+        if (moved) known.value = at
+        if (newerTime) knownAt = timestamp
+        val persistAt = newerTime && (
+            moved ||
+                savedAt == null ||
+                savedAt!!.isAfter(clock()) ||
+                timestamp.secondsSince(savedAt!!) >= REMEMBER_AT_STEP_SECONDS
+            )
+        if (!moved && !persistAt) return
+        if (persistAt) savedAt = timestamp
         prefs.edit {
-            putLong(KEY_LAT, at.latitude.toRawBits())
-            putLong(KEY_LON, at.longitude.toRawBits())
+            if (moved) {
+                putLong(KEY_LAT, at.latitude.toRawBits())
+                putLong(KEY_LON, at.longitude.toRawBits())
+            }
+            if (persistAt) putLong(KEY_AT, timestamp.toEpochMilli())
         }
     }
 
@@ -199,14 +264,19 @@ class ForegroundLocation(
         return Coordinate(Double.fromBits(prefs.getLong(KEY_LAT, 0)), Double.fromBits(prefs.getLong(KEY_LON, 0)))
     }
 
+    private fun loadAt(): Instant? =
+        if (prefs.contains(KEY_AT)) Instant.ofEpochMilli(prefs.getLong(KEY_AT, 0)) else null
+
     companion object {
         const val KEY_LAT = "location.lastLat"
         const val KEY_LON = "location.lastLon"
+        const val KEY_AT = "location.lastAt"
 
         /** An older fix is a memory, not a position. */
         const val FRESH_SECONDS = 120.0
         const val GOOD_ACCURACY_M = 100.0
         private const val REMEMBER_STEP_M = 50.0
+        private const val REMEMBER_AT_STEP_SECONDS = 60.0
         private const val EXPIRY_CHECK_MILLIS = 5_000L
 
         /** The wait after a fence registration, doubled each time it is found failed. */

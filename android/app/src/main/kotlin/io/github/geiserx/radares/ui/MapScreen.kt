@@ -20,6 +20,7 @@ import android.graphics.Point
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.flowWithLifecycle
@@ -118,16 +120,45 @@ private const val SPAIN_ZOOM = 6.0
 /** Close enough to tell one road from the next. */
 private const val STREET_ZOOM = 14.0
 
-/** Where the map looks; it survives a rotation. */
+/** Returning after this long in the background re-enables following even when Android kept the process alive. */
+internal const val RECENTRE_AFTER_MILLIS = 600_000L
+
+/** Tells a rotation (same process) from an app opened again after Android ended it. */
+private val PROCESS = System.nanoTime().toDouble()
+
+/** Where the map looks; it survives a rotation. `at` is null until the map has shown a real place. */
 class MapCamera(var at: Coordinate? = null, var zoom: Double = SPAIN_ZOOM, following: Boolean = true) {
     /** The map keeps the position in the middle until the driver moves it. */
     var following by mutableStateOf(following)
 
     companion object {
-        val saver: Saver<MapCamera, Any> = listSaver(
-            save = { listOf(it.at?.latitude ?: Double.NaN, it.at?.longitude ?: Double.NaN, it.zoom, if (it.following) 1.0 else 0.0) },
-            restore = { (lat, lon, zoom, following) ->
-                MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), zoom, following == 1.0)
+        val saver: Saver<MapCamera, Any> = saver()
+
+        internal fun saver(elapsedRealtime: () -> Long = SystemClock::elapsedRealtime): Saver<MapCamera, Any> = listSaver(
+            save = {
+                listOf(
+                    it.at?.latitude ?: Double.NaN,
+                    it.at?.longitude ?: Double.NaN,
+                    it.zoom,
+                    if (it.following) 1.0 else 0.0,
+                    PROCESS,
+                    elapsedRealtime().toDouble(),
+                )
+            },
+            restore = { saved ->
+                // An app opened again (different process, legacy state, or config change after a long absence) starts at the position.
+                if (saved.size < 6 || saved[4] != PROCESS) {
+                    MapCamera()
+                } else {
+                    val savedAtMillis = saved[5].toLong()
+                    if (elapsedRealtime() - savedAtMillis >= RECENTRE_AFTER_MILLIS) {
+                        MapCamera()
+                    } else {
+                        val lat = saved[0]
+                        val lon = saved[1]
+                        MapCamera(if (lat.isNaN()) null else Coordinate(lat, lon), saved[2], saved[3] == 1.0)
+                    }
+                }
             },
         )
     }
@@ -147,6 +178,12 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     /** Before the first position the map shows an old place or all of Spain; the first one jumps, the rest glide. */
     private var centred = false
 
+    /** The old place the map actually opened on or moved to; each one counts once. */
+    private var known: Coordinate? = null
+
+    /** Monotonic elapsedRealtime when the activity stopped; returning after a real absence re-enables following. */
+    private var stoppedAtMillis: Long? = null
+
     private class Drawn(val item: MapItem, val marker: Marker, val line: Polyline?)
 
     init {
@@ -159,6 +196,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
         if (camera.at == null && opensAt != null) {
             camera.at = opensAt
             camera.zoom = STREET_ZOOM
+            known = opensAt
         }
         map = MapView(context).apply {
             // The view leaves the window with the tab and comes back with it; `close` is the real end.
@@ -189,15 +227,25 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
 
     private fun moved() {
         if (map.width == 0 || map.height == 0) return
-        camera.at = map.mapCenter.let { Coordinate(it.latitude, it.longitude) }
+        // All of Spain is not a place: kept as one, a rotation would open there instead of at the last known position.
+        if (camera.at != null || !camera.following) camera.at = map.mapCenter.let { Coordinate(it.latitude, it.longitude) }
         camera.zoom = map.zoomLevelDouble
         viewport.value = map.boundingBox.let { MapBox(south = it.latSouth, north = it.latNorth, west = it.lonWest, east = it.lonEast) }
     }
+
+    internal val showsDot get() = puck.fix != null
 
     /** Null when the position is too old to be "here": the dot goes and the map stays where it is. */
     fun showPosition(fix: Fix?) {
         puck.fix = fix
         if (fix != null && camera.following) centreOn(fix.coordinate) else map.postInvalidate()
+    }
+
+    /** Where the phone was last: the map goes there while there is no position, without a dot. */
+    fun showKnownPosition(at: Coordinate?) {
+        if (at == null || at == known) return
+        known = at
+        if (puck.fix == null && camera.following) jumpTo(at, streetZoom())
     }
 
     /** The finger wins: a glide still running would pull the map back under it. */
@@ -208,18 +256,39 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
 
     fun recentre() {
         camera.following = true
-        puck.fix?.let { centreOn(it.coordinate) }
+        val live = puck.fix
+        if (live != null) centreOn(live.coordinate) else known?.let { jumpTo(it, streetZoom()) }
+    }
+
+    internal fun onBackground(nowMillis: Long = SystemClock.elapsedRealtime()) {
+        stoppedAtMillis = nowMillis
+    }
+
+    internal fun onForeground(nowMillis: Long = SystemClock.elapsedRealtime()) {
+        val since = stoppedAtMillis ?: return
+        stoppedAtMillis = null
+        if (nowMillis - since >= RECENTRE_AFTER_MILLIS) {
+            camera.following = true
+            centred = false
+            (puck.fix?.coordinate ?: known)?.let { jumpTo(it, streetZoom()) }
+        }
     }
 
     private fun centreOn(at: Coordinate) {
-        val zoom = if (camera.zoom < STREET_ZOOM - 4) STREET_ZOOM else camera.zoom
-        if (centred && zoom == camera.zoom) {
-            map.controller.animateTo(at.point())
-        } else {
-            map.controller.setZoom(zoom)
-            map.controller.setCenter(at.point())
-        }
+        val zoom = streetZoom()
+        if (centred && zoom == camera.zoom) map.controller.animateTo(at.point()) else jumpTo(at, zoom)
         centred = true
+        map.invalidate()
+    }
+
+    private fun streetZoom() = if (camera.zoom < STREET_ZOOM - 4) STREET_ZOOM else camera.zoom
+
+    private fun jumpTo(at: Coordinate, zoom: Double) {
+        map.controller.setZoom(zoom)
+        // Before the first layout the map reports no movement, so the camera is told here.
+        camera.at = at
+        camera.zoom = zoom
+        map.controller.setCenter(at.point())
         map.invalidate()
     }
 
@@ -322,11 +391,25 @@ private class PuckOverlay(private val density: Float, private val onDrag: () -> 
 @Composable
 fun rememberMapSession(graph: AppGraph): MapSession {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val camera = rememberSaveable(saver = MapCamera.saver) { MapCamera() }
     val session = remember {
-        MapSession(context, camera, opensAt = graph.location.lastKnown ?: WakeUps.parkedPosition(context))
+        MapSession(context, camera, opensAt = graph.location.lastKnown.value ?: WakeUps.parkedPosition(context))
     }
-    DisposableEffect(session) { onDispose { session.close() } }
+    DisposableEffect(session, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> session.onBackground()
+                Lifecycle.Event.ON_START -> session.onForeground()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            session.close()
+        }
+    }
     return session
 }
 
@@ -339,6 +422,7 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
     val store by graph.feed.store.collectAsState()
     val driveOn by graph.driveOn.collectAsState()
     val foreground by graph.location.fix.collectAsState()
+    val lastKnown by graph.location.lastKnown.collectAsState()
     var access by remember { mutableStateOf(LocationAccess.of(context)) }
     val me = listOfNotNull(snapshot?.lastFix, foreground).maxByOrNull { it.timestamp }
 
@@ -367,6 +451,8 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
     }
 
     LaunchedEffect(session, me) { session.showPosition(me) }
+    // The phone's cached location often arrives after the map has opened.
+    LaunchedEffect(session, lastKnown) { session.showKnownPosition(lastKnown) }
 
     // At most four times a second, however fast the finger moves; the last position always counts (conflate).
     // A new day in Madrid draws again too: an announcement may start or end with nothing else changed.
@@ -389,7 +475,7 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (!session.camera.following && me != null) {
+            if (!session.camera.following && (me != null || lastKnown != null)) {
                 ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
             }
             MapCardView(
