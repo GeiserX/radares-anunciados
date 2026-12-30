@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ApplicationProvider
 import io.github.geiserx.radares.RadaresApp
 import io.github.geiserx.radares.TestRadaresApp
@@ -59,6 +60,24 @@ class MapScreenTest {
             assertEquals(here.latitude, session.map.mapCenter.latitude, 0.001)
             assertTrue(session.showsDot)
         }
+    }
+
+    /** The build copies both snapshots into the app: a missing one shows only as a map without lines. */
+    @Test
+    fun theAppCarriesItsRoads() = assertNotNull(graph.roads.loadIfNeeded())
+
+    @Test
+    fun aLongWaitWithoutAnyPositionSaysSo() {
+        val app: RadaresApp = ApplicationProvider.getApplicationContext()
+        shadowOf(app).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        shadowOf(app.getSystemService(LocationManager::class.java)).setLocationEnabled(true)
+        compose.setContent { MapScreen(graph, rememberMapSession(graph)) }
+        compose.mainClock.advanceTimeBy(LOCATING_TIMEOUT_MILLIS - 1_000)
+        compose.onNodeWithText("Buscando ubicación…").assertExists()
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.onNodeWithText("Sin señal GPS aún", substring = true).assertExists()
+        compose.runOnUiThread { graph.location.receive(Fix(Coordinate(41.65, -0.88), Instant.now(), null, null, 20.0)) }
+        compose.onNodeWithText("Sin señal GPS aún", substring = true).assertDoesNotExist()
     }
 
     /** As after onboarding: the map comes on screen while the activity already runs in front. */

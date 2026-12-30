@@ -14,6 +14,7 @@ package io.github.geiserx.radares.ui
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
@@ -170,6 +171,9 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     val viewport = MutableStateFlow<MapBox?>(null)
 
     private val lines = FolderOverlay()
+
+    /** The corridors' lines apart, to hide them all at once when zoomed out. */
+    private val corridorLines = FolderOverlay()
     private val markers = FolderOverlay()
     private val puck = PuckOverlay(context.resources.displayMetrics.density) { release() }
     private val shown = HashMap<String, Drawn>()
@@ -184,7 +188,8 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     /** Monotonic elapsedRealtime when the activity stopped; returning after a real absence re-enables following. */
     private var stoppedAtMillis: Long? = null
 
-    private class Drawn(val item: MapItem, val marker: Marker, val line: Polyline?)
+    /** `line` is every overlay of the line: its casing, itself, its end. */
+    private class Drawn(val item: MapItem, val marker: Marker, val line: List<Overlay>)
 
     init {
         Configuration.getInstance().apply {
@@ -207,6 +212,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             // Dark map: the tiles' colours inverted, like the rest of the app.
             overlayManager.tilesOverlay.setColorFilter(TilesOverlay.INVERT_COLORS)
+            overlays.add(corridorLines)
             overlays.add(lines)
             overlays.add(markers)
             overlays.add(puck)
@@ -223,9 +229,11 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
             })
             addOnFirstLayoutListener { _, _, _, _, _ -> moved() }
         }
+        corridorLines.isEnabled = map.zoomLevelDouble >= CORRIDOR_LINE_ZOOM
     }
 
     private fun moved() {
+        corridorLines.isEnabled = map.zoomLevelDouble >= CORRIDOR_LINE_ZOOM
         if (map.width == 0 || map.height == 0) return
         // All of Spain is not a place: kept as one, a rotation would open there instead of at the last known position.
         if (camera.at != null || !camera.following) camera.at = map.mapCenter.let { Coordinate(it.latitude, it.longitude) }
@@ -301,7 +309,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
                 if (gone) {
                     if (drawn.marker.isInfoWindowShown) drawn.marker.closeInfoWindow()
                     markers.remove(drawn.marker)
-                    drawn.line?.let(lines::remove)
+                    drawn.line.forEach(linesOf(drawn.item)::remove)
                 }
             }
         }
@@ -312,7 +320,7 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
     private fun draw(item: MapItem, locale: Locale): Drawn {
         val radar = item.radar
         val marker = Marker(map).apply {
-            position = radar.start.point()
+            position = item.at.point()
             title = Phrasing.kindTitle(radar, locale)
             snippet = Phrasing.body(radar, locale)
             subDescription = map.context.getString(R.string.marker_source, radar.attribution.ifEmpty { radar.source })
@@ -325,22 +333,53 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
                 true
             }
         }
-        val line = item.line?.let { points ->
-            Polyline().apply {
-                setPoints(points.map { it.point() })
-                outlinePaint.color = markerStyle(radar.kind).first
-                // An announced street is a hint under its marker, not a stretch.
-                if (item.isStreet) outlinePaint.alpha = 115
-                outlinePaint.strokeWidth = 4 * map.resources.displayMetrics.density
-                outlinePaint.strokeCap = Paint.Cap.ROUND
-            }
-        }
+        val line = drawLine(item)
         markers.add(marker)
-        line?.let(lines::add)
+        line.forEach(linesOf(item)::add)
         return Drawn(item, marker, line)
     }
 
+    private fun linesOf(item: MapItem) = if (item.isCorridor) corridorLines else lines
+
+    private fun drawLine(item: MapItem): List<Overlay> {
+        val style = lineStyle(item) ?: return emptyList()
+        val density = map.resources.displayMetrics.density
+        val points = item.line.orEmpty().map { it.point() }
+        fun stroke(color: Int, widthDp: Float) = Polyline().apply {
+            setPoints(points)
+            outlinePaint.color = color
+            outlinePaint.strokeWidth = widthDp * density
+            outlinePaint.strokeCap = Paint.Cap.ROUND
+            outlinePaint.strokeJoin = Paint.Join.ROUND
+        }
+        val line = stroke(style.color, style.widthDp).apply {
+            outlinePaint.alpha = style.alpha
+            style.dashDp?.let { dash -> outlinePaint.pathEffect = DashPathEffect(FloatArray(dash.size) { dash[it] * density }, 0f) }
+        }
+        if (!style.ends) return listOf(line)
+        val end = Marker(map).apply {
+            position = points.last()
+            icon = endDot(style.color, density)
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            setInfoWindow(null)
+            // The section's own marker has the words.
+            setOnMarkerClickListener { _, _ -> false }
+        }
+        return listOf(stroke(CASING, style.widthDp + 2), line, end)
+    }
+
     fun close() = map.onDetach()
+}
+
+/** Under a section's line, so it stands out from the roads of the dark map. */
+private const val CASING = 0xAA000000.toInt()
+
+/** Where a section ends: a plain dot, 10 dp across. */
+private fun endDot(color: Int, density: Float): Drawable = GradientDrawable().apply {
+    shape = GradientDrawable.OVAL
+    setColor(color)
+    setStroke(density.toInt(), CASING)
+    setSize((10 * density).toInt(), (10 * density).toInt())
 }
 
 private fun Coordinate.point() = GeoPoint(latitude, longitude)
@@ -424,6 +463,7 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
     val foreground by graph.location.fix.collectAsState()
     val lastKnown by graph.location.lastKnown.collectAsState()
     var access by remember { mutableStateOf(LocationAccess.of(context)) }
+    var locatingTimedOut by remember { mutableStateOf(false) }
     val me = listOfNotNull(snapshot?.lastFix, foreground).maxByOrNull { it.timestamp }
 
     LifecycleResumeEffect(session) {
@@ -440,13 +480,28 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
                 while (true) {
                     access = LocationAccess.of(context)
                     val wanted = access == LocationAccess.READY && !driveOn
-                    if (wanted != started) if (wanted) graph.location.start() else graph.location.stop()
-                    started = wanted
+                    if (wanted && !started) {
+                        started = graph.location.start()
+                    } else if (!wanted && started) {
+                        graph.location.stop()
+                        started = false
+                    }
                     delay(2000)
                 }
             } finally {
                 graph.location.stop()
             }
+        }
+    }
+
+    // Counted only while the map is in front: a phone back from the pocket has only just started to look.
+    LaunchedEffect(lifecycle, me == null, access) {
+        locatingTimedOut = false
+        if (me != null || access != LocationAccess.READY) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            locatingTimedOut = false
+            delay(LOCATING_TIMEOUT_MILLIS)
+            locatingTimedOut = true
         }
     }
 
@@ -457,9 +512,11 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
     // At most four times a second, however fast the finger moves; the last position always counts (conflate).
     // A new day in Madrid draws again too: an announcement may start or end with nothing else changed.
     LaunchedEffect(session, locale, lifecycle) {
-        combine(session.viewport, graph.feed.store, madridDays().flowWithLifecycle(lifecycle)) { box, radars, _ -> box to radars }.conflate().collect { (box, radars) ->
+        combine(session.viewport, graph.feed.store, graph.roads.roads, madridDays().flowWithLifecycle(lifecycle)) { box, radars, roads, _ ->
+            Triple(box, radars, roads)
+        }.conflate().collect { (box, radars, roads) ->
             if (box == null || radars == null) return@collect
-            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, Instant.now()) }
+            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, Instant.now()) { roads?.line(it) } }
             session.showRadars(visible, locale)
             delay(250)
         }
@@ -479,7 +536,9 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
                 ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
             }
             MapCardView(
-                remember(access, snapshot, me, store, locale) { mapCard(access, snapshot, me?.coordinate, store, Instant.now(), locale) },
+                remember(access, snapshot, me, store, locale, lastKnown, locatingTimedOut) {
+                    mapCard(access, snapshot, me?.coordinate, store, Instant.now(), locale, lastKnown, locatingTimedOut)
+                },
                 onAppSettings = { openAppSettings(context) },
                 onLocationSettings = { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
             )
@@ -518,21 +577,31 @@ private fun markerIcon(context: Context, kind: Kind): Drawable {
     }
 }
 
-/** The card in each of its states; the two that a setting fixes carry the way to it. */
+/** The card in each of its states; the ones that a setting fixes carry the way to it. */
 @Composable
 fun MapCardView(card: MapCard, onAppSettings: () -> Unit, onLocationSettings: () -> Unit) {
     val radiusKm = (Thresholds.mapRadiusM / 1000).toInt()
     val openSettings = stringResource(R.string.onb_open_settings)
     when (card) {
         is MapCard.Drive -> RadarCard(card.content)
-        is MapCard.Nearest -> RadarCard(card.content, label = stringResource(if (card.driving) R.string.map_driving_nearest else R.string.map_nearest))
+        is MapCard.Nearest -> RadarCard(
+            card.content,
+            label = stringResource(
+                when {
+                    card.lastKnown -> R.string.map_last_known
+                    card.driving -> R.string.map_driving_nearest
+                    else -> R.string.map_nearest
+                },
+            ),
+        )
         is MapCard.NoneNearby -> MessageCard(
             stringResource(R.string.map_none_nearby, radiusKm),
-            if (card.driving) stringResource(R.string.map_driving) else null,
+            if (card.lastKnown) stringResource(R.string.map_last_known) else if (card.driving) stringResource(R.string.map_driving) else null,
         )
         MapCard.NoPermission -> MessageCard(stringResource(R.string.map_no_permission), stringResource(R.string.map_no_permission_body), openSettings, onAppSettings)
         MapCard.LocationOff -> MessageCard(stringResource(R.string.map_location_off), stringResource(R.string.map_location_off_body), openSettings, onLocationSettings)
         MapCard.Locating -> MessageCard(stringResource(R.string.map_locating))
+        MapCard.NoSignal -> MessageCard(stringResource(R.string.map_no_signal), action = openSettings, onAction = onLocationSettings)
         MapCard.LoadingRadars -> MessageCard(stringResource(R.string.map_loading))
     }
 }

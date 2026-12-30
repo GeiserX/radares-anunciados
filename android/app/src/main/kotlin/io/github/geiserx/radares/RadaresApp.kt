@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Process start: the three channels, the bundled snapshot on first launch, the periodic feed job, the wake-ups.
+// Process start: the three channels, the bundled snapshots on first launch, the periodic feed job, the wake-ups.
 
 package io.github.geiserx.radares
 
@@ -24,6 +24,7 @@ open class RadaresApp : Application() {
         Executors.newSingleThreadExecutor().execute {
             graph.installSnapshotIfNeeded()
             graph.feed.loadIfNeeded()
+            graph.roads.loadIfNeeded()
         }
         FeedRefreshWorker.schedule(this)
         WakeUps.register(this)

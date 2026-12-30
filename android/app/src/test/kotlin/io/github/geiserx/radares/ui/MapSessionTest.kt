@@ -6,6 +6,7 @@
 package io.github.geiserx.radares.ui
 
 import android.content.Context
+import android.graphics.Paint
 import android.os.Looper
 import android.view.View
 import androidx.compose.runtime.saveable.SaverScope
@@ -26,6 +27,7 @@ import org.junit.runner.RunWith
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.overlay.FolderOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.time.Duration
@@ -61,8 +63,16 @@ class MapSessionTest {
 
     private fun item(id: String) = MapItem(radar(id))
 
-    private fun markers(session: MapSession) =
-        session.map.overlays.filterIsInstance<FolderOverlay>().flatMap { it.items }.filterIsInstance<Marker>()
+    private fun folders(session: MapSession) = session.map.overlays.filterIsInstance<FolderOverlay>()
+
+    /** The radars' markers; the dot at the end of a section is among the lines. */
+    private fun markers(session: MapSession) = folders(session).last().items.filterIsInstance<Marker>()
+
+    private fun lines(session: MapSession) = folders(session).flatMap { it.items }.filterIsInstance<Polyline>()
+
+    private val road = listOf(zaragoza, Coordinate(41.68, -0.95), Coordinate(41.7, -0.9))
+
+    private fun stretch(id: String, role: Role) = MapItem(radar(id, Kind.STRETCH, end = road.last()).copy(role = role), road)
 
     @Test
     fun aNewInstallShowsSpainAndTheFirstPositionTakesTheMapThere() {
@@ -239,12 +249,66 @@ class MapSessionTest {
     @Test
     fun aRefreshKeepsTheMarkersThatStay() {
         val session = session()
-        session.showRadars(listOf(item("a"), MapItem(radar("b", Kind.STRETCH, end = Coordinate(41.7, -0.9)), listOf(zaragoza, Coordinate(41.7, -0.9)))), es)
+        session.showRadars(listOf(item("a"), stretch("b", Role.AVERAGE_SPEED_SECTION), stretch("c1", Role.MOBILE_CORRIDOR)), es)
         val a = markers(session).first()
-        assertEquals("two markers and one line", 3, session.map.overlays.filterIsInstance<FolderOverlay>().sumOf { it.items.size })
+        assertEquals("three markers, a section's casing, line and end, a corridor's line", 7, folders(session).sumOf { it.items.size })
         session.showRadars(listOf(item("a"), item("c")), es)
         assertEquals(2, markers(session).size)
         assertSame(a, markers(session).first())
-        assertEquals("the line went with its marker", 2, session.map.overlays.filterIsInstance<FolderOverlay>().sumOf { it.items.size })
+        assertEquals("the lines went with their markers", 2, folders(session).sumOf { it.items.size })
+    }
+
+    @Test
+    fun aSectionIsASolidLineOnADarkCasingWithADotAtItsEnd() {
+        val session = session()
+        session.showRadars(listOf(stretch("s", Role.AVERAGE_SPEED_SECTION)), es)
+        val (casing, line) = lines(session)
+        val density = context.resources.displayMetrics.density
+        assertEquals(5.5f * density, casing.outlinePaint.strokeWidth, 0.01f)
+        assertEquals(0xAA000000.toInt(), casing.outlinePaint.color)
+        assertEquals(3.5f * density, line.outlinePaint.strokeWidth, 0.01f)
+        assertEquals(0xFF9F0A, line.outlinePaint.color and 0xFFFFFF)
+        assertEquals(217, line.outlinePaint.alpha)
+        assertNull(line.outlinePaint.pathEffect)
+        assertEquals("the road, not its two ends", road.size, line.actualPoints.size)
+        val dot = folders(session).flatMap { it.items }.filterIsInstance<Marker>().minus(markers(session).toSet()).single()
+        assertEquals(road.last().latitude, dot.position.latitude, 1e-9)
+        assertEquals(zaragoza.latitude, markers(session).single().position.latitude, 1e-9)
+    }
+
+    @Test
+    fun everyLineHasRoundCapsAndJoinsAndTheHintsAreDashed() {
+        val session = session()
+        val street = MapItem(radar("street", Kind.MOBILE_ANNOUNCED), road)
+        session.showRadars(listOf(stretch("s", Role.AVERAGE_SPEED_SECTION), stretch("c", Role.MOBILE_CORRIDOR), street), es)
+        assertEquals(4, lines(session).size)
+        lines(session).forEach {
+            assertEquals(Paint.Cap.ROUND, it.outlinePaint.strokeCap)
+            assertEquals(Paint.Join.ROUND, it.outlinePaint.strokeJoin)
+        }
+        assertEquals("the corridor and the street", 2, lines(session).count { it.outlinePaint.pathEffect != null && it.outlinePaint.alpha == 115 })
+    }
+
+    @Test
+    fun aStretchWithoutARoadHasAMarkerAndNoLine() {
+        val session = session()
+        session.showRadars(listOf(MapItem(radar("s", Kind.STRETCH, end = road.last()).copy(role = Role.MOBILE_CORRIDOR))), es)
+        assertEquals(1, markers(session).size)
+        assertEquals(0, lines(session).size)
+    }
+
+    @Test
+    fun zoomedOutTheCorridorsKeepTheirMarkersAndLoseTheirLines() {
+        val session = session(MapCamera(zaragoza, 11.0, following = false))
+        session.showRadars(listOf(stretch("s", Role.AVERAGE_SPEED_SECTION), stretch("c", Role.MOBILE_CORRIDOR)), es)
+        val (corridors, sections, markers) = folders(session)
+        assertEquals(1, corridors.items.size)
+        for ((zoom, shown) in listOf(10.5 to true, 10.4 to false, 14.0 to true, 6.0 to false)) {
+            session.map.controller.setZoom(zoom)
+            assertEquals("at $zoom", shown, corridors.isEnabled)
+            assertTrue(sections.isEnabled)
+            assertTrue(markers.isEnabled)
+        }
+        assertFalse("a map that opens on all of Spain has none", folders(session()).first().isEnabled)
     }
 }

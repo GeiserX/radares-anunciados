@@ -70,6 +70,10 @@ object Thresholds {
     // Feed (design 5)
     const val feedMinFeatures: Int = 2000
     const val feedTimeoutSeconds: Double = 15.0
+    /// A roads.json with fewer usable entries is not the real one.
+    const val roadsMinEntries: Int = 500
+    /// roads.json larger than this is refused.
+    const val roadsMaxBytes: Int = 4_000_000
     const val refreshForegroundHours: Double = 6.0
     const val refreshBackgroundHours: Double = 6.0
     const val refreshDriveStartHours: Double = 24.0

@@ -37,6 +37,9 @@ class MapCardTest {
             texts.forEach { compose.onNodeWithText(it).assertExists() }
         }
         shows(MapCard.Locating, "Buscando ubicación…")
+        shows(MapCard.Nearest(nearest, driving = false, lastKnown = true), "Última ubicación conocida", "Radar fijo", "1,2 km")
+        compose.onNodeWithText("Radar más cercano").assertDoesNotExist()
+        shows(MapCard.NoneNearby(driving = false, lastKnown = true), "Sin radares en 5 km", "Última ubicación conocida")
         shows(MapCard.LoadingRadars, "Cargando radares…")
         shows(MapCard.NoneNearby(driving = false), "Sin radares en 5 km")
         shows(MapCard.NoneNearby(driving = true), "Sin radares en 5 km", "En viaje: vigilando los radares publicados.")
@@ -45,6 +48,8 @@ class MapCardTest {
         compose.onNodeWithText("Abrir ajustes").performClick()
         shows(MapCard.LocationOff, "Ubicación desactivada")
         compose.onNodeWithText("Abrir ajustes").performClick()
-        assertEquals(listOf("app", "location"), opened)
+        shows(MapCard.NoSignal, "Sin señal GPS aún — comprueba la precisión de ubicación o sal al exterior")
+        compose.onNodeWithText("Abrir ajustes").performClick()
+        assertEquals(listOf("app", "location", "location"), opened)
     }
 }

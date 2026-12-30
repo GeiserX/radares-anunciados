@@ -20,6 +20,8 @@ import io.github.geiserx.radares.drive.WakeUps
 import io.github.geiserx.radares.feed.FeedClient
 import io.github.geiserx.radares.feed.FeedRepository
 import io.github.geiserx.radares.feed.FeedStore
+import io.github.geiserx.radares.feed.RoadsClient
+import io.github.geiserx.radares.feed.RoadsStore
 import io.github.geiserx.radares.health.AppLog
 import io.github.geiserx.radares.surfaces.AlertDispatcher
 import io.github.geiserx.radares.surfaces.Notifier
@@ -33,7 +35,8 @@ class AppGraph(val context: Context) {
     val log = AppLog(File(context.filesDir, "events.jsonl")) {
         ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     }
-    val feed = FeedRepository(files, FeedClient(), log)
+    val roads = RoadsStore(context.filesDir, RoadsClient(), log, snapshot = { context.assets.open("roads-snapshot.json") })
+    val feed = FeedRepository(files, FeedClient(), log, roads = roads)
     val ledger = PassLedgerFile(File(context.filesDir, "passes.json"))
     val notifier = Notifier(context)
     val speaker: Speaker by lazy { Speaker(context) }
@@ -49,6 +52,7 @@ class AppGraph(val context: Context) {
             fenceAt = { WakeUps.armedFence(context) },
             armFence = { WakeUps.armFence(context, it) },
             startDrive = { DriveService.start(context, Wake.Foreground) },
+            note = { log.note("location: $it") },
         )
     }
 

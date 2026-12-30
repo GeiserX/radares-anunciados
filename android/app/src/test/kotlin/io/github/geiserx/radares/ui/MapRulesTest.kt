@@ -44,7 +44,8 @@ class MapRulesTest {
 
     private fun card(
         access: LocationAccess = LocationAccess.READY, drive: DriveSnapshot? = null, me: Coordinate? = this.me, store: RadarStore? = RadarStore(emptyList()),
-    ) = mapCard(access, drive, me, store, now, es)
+        lastKnown: Coordinate? = null, timedOut: Boolean = false,
+    ) = mapCard(access, drive, me, store, now, es, lastKnown, timedOut)
 
     private val watching = DriveSnapshot.empty(now, es)
 
@@ -66,6 +67,26 @@ class MapRulesTest {
         assertEquals(MapCard.Locating, card(me = null))
         assertEquals(MapCard.LoadingRadars, card(store = null))
         assertEquals(MapCard.NoneNearby(driving = false), card(store = store))
+    }
+
+    @Test
+    fun withoutAPositionTheCardAnswersForTheLastKnownOneAndSaysSo() {
+        val store = RadarStore(listOf(radar("near", 41.01), radar("there", 40.02)))
+        val there = Coordinate(40.0, -1.0)
+        val card = card(me = null, store = store, lastKnown = there) as MapCard.Nearest
+        assertTrue(card.lastKnown)
+        assertEquals(2220, card.content.distanceMetres)
+        assertEquals(card, card(me = null, store = store, lastKnown = there, timedOut = true), "a known place is worth more than the wait")
+        assertEquals(false, (card(store = store, lastKnown = there) as MapCard.Nearest).lastKnown, "a live position wins")
+        assertEquals(MapCard.NoneNearby(driving = false, lastKnown = true), card(me = null, lastKnown = there))
+        assertEquals(MapCard.LoadingRadars, card(me = null, store = null, lastKnown = there))
+        assertEquals(MapCard.NoPermission, card(LocationAccess.NO_PERMISSION, me = null, lastKnown = there))
+    }
+
+    @Test
+    fun aLongWaitWithNoPlaceAtAllSaysThereIsNoSignal() {
+        assertEquals(MapCard.NoSignal, card(me = null, timedOut = true))
+        assertEquals(MapCard.LocationOff, card(LocationAccess.SERVICES_OFF, me = null, timedOut = true))
     }
 
     @Test
@@ -91,7 +112,48 @@ class MapRulesTest {
                 radar("across", 40.8, kind = Kind.STRETCH, end = Coordinate(41.2, -1.0)),
             ),
         )
-        assertEquals(listOf("in", "note", "across"), visibleItems(store, box, now).map { it.radar.id })
+        val road = listOf(Coordinate(40.8, -1.0), Coordinate(41.0, -1.05), Coordinate(41.2, -1.0))
+        assertEquals(listOf("in", "note", "across"), visibleItems(store, box, now) { id -> road.takeIf { id == "across" } }.map { it.radar.id })
+        assertEquals(listOf("in", "note"), visibleItems(store, box, now).map { it.radar.id }, "its marker is outside and it has no line")
+    }
+
+    private fun stretch(id: String, role: Role) = radar(id, 41.0, kind = Kind.STRETCH, end = Coordinate(41.05, -1.0)).copy(role = role)
+
+    /** The two ends of a stretch are not its road: without one there is a marker and nothing else. */
+    @Test
+    fun aStretchIsDrawnAlongItsRoadOrNotAtAll() {
+        val road = listOf(Coordinate(41.0, -1.0), Coordinate(41.0, -1.02), Coordinate(41.05, -1.02), Coordinate(41.05, -1.0))
+        val store = RadarStore(listOf(stretch("known", Role.AVERAGE_SPEED_SECTION), stretch("unknown", Role.MOBILE_CORRIDOR)))
+        val (known, unknown) = visibleItems(store, box, now) { id -> road.takeIf { id == "known" } }
+        assertEquals(road, known.line)
+        assertEquals(null, unknown.line)
+        assertEquals(null, lineStyle(unknown))
+        assertEquals(unknown.radar.start, unknown.at)
+    }
+
+    @Test
+    fun aCorridorsMarkerIsHalfwayAlongItsRoadAndASectionsIsAtItsStart() {
+        // 1 km east, then 3 km north: halfway is 1 km up the second leg.
+        val corner = Geo.destination(me, 90.0, 1000.0)
+        val road = listOf(me, corner, Geo.destination(corner, 0.0, 3000.0))
+        val corridor = MapItem(stretch("c", Role.MOBILE_CORRIDOR), road)
+        assertEquals(1000.0, Geo.distance(corner, corridor.at), 2.0)
+        assertEquals(me, MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), road).at)
+    }
+
+    @Test
+    fun theSectionStandsOutAndTheHintsAreThinAndDashed() {
+        val road = listOf(me, Coordinate(41.05, -1.0))
+        val section = lineStyle(MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), road))!!
+        val corridor = lineStyle(MapItem(stretch("c", Role.MOBILE_CORRIDOR), road))!!
+        val street = lineStyle(MapItem(streetPoint("a", 0.0), road))!!
+        assertEquals(LineStyle(0xFFFF9F0A.toInt(), 217, 3.5f, null, ends = true), section)
+        assertEquals(LineStyle(0xFFFF9F0A.toInt(), 115, 2.5f, listOf(10f, 6f)), corridor)
+        assertEquals(0xFF0A84FF.toInt(), street.color)
+        assertEquals(115, street.alpha)
+        assertEquals(2.5f, street.widthDp)
+        assertTrue(street.dashDp!!.first() < corridor.dashDp!!.first(), "short dashes")
+        assertEquals(null, lineStyle(MapItem(radar("p", 41.0))))
     }
 
     private fun streetPoint(id: String, metres: Double, name: String = "Calle Mayor", source: String = "leon", from: String = "2026-12-23T23:00:00Z") =

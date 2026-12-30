@@ -27,7 +27,13 @@ class ForegroundLocationTest {
         var onFix: ((Fix) -> Unit)? = null
         var asked = 0
         override fun once(onFix: (Fix) -> Unit) { asked++ }
-        override fun subscribe(onFix: (Fix) -> Unit) { this.onFix = onFix }
+        var subscribed = 0
+        var refuse: (() -> Unit)? = null
+        override fun subscribe(onFix: (Fix) -> Unit, onFailure: () -> Unit) {
+            subscribed++
+            this.onFix = onFix
+            refuse = onFailure
+        }
         override fun stop() { onFix = null }
     }
 
@@ -40,9 +46,10 @@ class ForegroundLocationTest {
     private var registrationWorks = true
     private val armed = mutableListOf<Coordinate>()
     private var drives = 0
+    private val notes = mutableListOf<String>()
 
     private fun location() = ForegroundLocation(
-        source, prefs, { permitted }, { driveOn }, { fence }, { fence = it.takeIf { registrationWorks }; armed += it }, { drives++ }, { now },
+        source, prefs, { permitted }, { driveOn }, { fence }, { fence = it.takeIf { registrationWorks }; armed += it }, { drives++ }, { now }, { notes += it },
     )
 
     /** Time goes by with no fix. */
@@ -250,7 +257,7 @@ class ForegroundLocationTest {
     }
 
     @Test
-    fun anOlderFixInsideTheFreshWindowAfterRestartDoesNotMoveTheDotOrFence() {
+    fun aFreshFixBehindTheRememberedTimeShowsTheDotButMovesNeitherThePlaceNorTheFence() {
         val newer = Coordinate(41.65, -0.89)
         val older = Coordinate(37.98, -1.13)
         location().receive(fix(at = newer, age = 10))
@@ -259,13 +266,13 @@ class ForegroundLocationTest {
 
         val restarted = location()
         restarted.receive(fix(at = older, age = 90))
-        assertNull("older cached fix does not publish a live dot", restarted.fix.value)
+        assertEquals("the remembered time may come from another clock: a fresh fix is still a position", older, restarted.fix.value?.coordinate)
         assertEquals("remembered place stays at newer fix", newer, restarted.lastKnown.value)
         assertEquals("older cached fix does not move the parked fence", 0, armed.size)
     }
 
     @Test
-    fun stoppingFlushesStationaryTimestampSoOlderFixAfterRestartIsRejected() {
+    fun stoppingFlushesStationaryTimestampSoAnOlderFixAfterRestartMovesNoPlaceOrFence() {
         val other = Coordinate(37.98, -1.13)
         val location = location()
         location.start()
@@ -278,9 +285,64 @@ class ForegroundLocationTest {
 
         val restarted = location()
         restarted.receive(fix(at = other, age = 20)) // t=30
-        assertNull("older fix from t=30 is rejected after stop() flushed t=50", restarted.fix.value)
-        assertEquals(home, restarted.lastKnown.value)
+        assertEquals("the fix from t=30 is older than the t=50 that stop() flushed", home, restarted.lastKnown.value)
         assertEquals(0, armed.size)
+    }
+
+    @Test
+    fun aRefusedRequestIsMadeAgainLessAndLessOftenUntilTheMapGoes() {
+        val location = location()
+        assertTrue(location.start())
+        assertEquals(1, source.subscribed)
+        for ((tries, wait) in listOf(5L, 10L, 20L, 40L, 60L, 60L).withIndex()) {
+            source.refuse!!()
+            idle(wait - 1)
+            assertEquals(tries + 1, source.subscribed)
+            idle(1)
+            assertEquals("after $wait s", tries + 2, source.subscribed)
+        }
+        idle(300)
+        assertEquals("a request that was not refused stays", 7, source.subscribed)
+        assertEquals("the current location is asked for once", 1, source.asked)
+        source.refuse!!()
+        location.stop()
+        idle(300)
+        assertEquals(7, source.subscribed)
+    }
+
+    @Test
+    fun startSaysWhetherItStarted() {
+        permitted = false
+        assertFalse(location().start())
+        permitted = true
+        assertTrue(location().start())
+    }
+
+    @Test
+    fun aRejectedFixIsLoggedWithItsAgeAtMostOnceAMinute() {
+        val location = location()
+        location.receive(fix(age = 3600))
+        location.receive(fix(age = 3600))
+        assertEquals(listOf("fix rejected, too old: 3600 s old, 10 m"), notes)
+        location.receive(fix())
+        location.receive(fix(age = 30))
+        location.receive(fix(age = 30))
+        assertEquals("another reason has its own row", 2, notes.size)
+        now = now.plusSeconds(61)
+        location.receive(fix(age = 3600))
+        assertEquals(3, notes.size)
+        assertFalse("no position in the log", notes.any { it.contains("41.6") })
+    }
+
+    /** The phone corrects its clock by ten minutes: the fix shown is then from the future, and must not hold back the next. */
+    @Test
+    fun aClockSetBackDoesNotFreezeTheDot() {
+        val location = location()
+        location.receive(fix())
+        now = now.minusSeconds(600)
+        val here = Coordinate(41.70, -0.80)
+        location.receive(fix(here))
+        assertEquals(here, location.fix.value?.coordinate)
     }
 
     @Test

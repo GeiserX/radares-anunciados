@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The periodic feed job (SPEC 1): every 6 h on any network, plus the once-a-day health notice (SPEC 9): when Estado
-// is red and the app is not in front, one plain notification on the "estado" channel at most every 24 h.
+// The periodic feed job (SPEC 1), the road sidecar with it: every 6 h on any network, plus the once-a-day health
+// notice (SPEC 9): when Estado is red and the app is not in front, one plain notification on the "estado" channel at
+// most every 24 h.
 
 package io.github.geiserx.radares.feed
 

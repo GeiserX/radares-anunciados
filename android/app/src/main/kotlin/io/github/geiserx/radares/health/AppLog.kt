@@ -111,6 +111,9 @@ class AppLog(file: File, private val inFront: () -> Boolean = { false }) : AppEv
     override fun feedChecked(etag: String?, notModified: Boolean) = post(LogEvent.FeedChecked(etag, notModified))
     override fun feedUpdated(count: Int, etag: String?) = post(LogEvent.FeedUpdated(count, etag))
     override fun feedFailed(error: String) = post(LogEvent.FeedFailed(error))
+    override fun roadsChecked(etag: String?, notModified: Boolean) = post(LogEvent.RoadsChecked(etag, notModified))
+    override fun roadsUpdated(count: Int, etag: String?) = post(LogEvent.RoadsUpdated(count, etag))
+    override fun roadsFailed(error: String) = post(LogEvent.RoadsFailed(error))
     override fun bgTaskRan(expired: Boolean) = post(LogEvent.BgTaskRan(expired))
 
     private companion object {
