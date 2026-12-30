@@ -32,8 +32,26 @@ struct MapView: View {
             ForEach(items) { item in
                 let radar = item.radar
                 if let line = item.line, let style = item.lineStyle {
-                    MapPolyline(coordinates: line.map(\.cl))
+                    let coordinates = line.map(\.cl)
+                    if let haloStyle = style.haloStrokeStyle, let haloOpacity = style.haloOpacity {
+                        MapPolyline(coordinates: coordinates)
+                            .stroke(.black.opacity(haloOpacity), style: haloStyle)
+                    }
+                    MapPolyline(coordinates: coordinates)
                         .stroke(radar.kind.color.opacity(style.opacity), style: style.strokeStyle)
+                }
+                if let endCap = item.endCapCoordinate {
+                    Annotation("", coordinate: endCap.cl, anchor: .center) {
+                        Circle()
+                            .fill(radar.kind.color)
+                            .overlay {
+                                Circle().stroke(.black.opacity(0.67), lineWidth: 1)
+                            }
+                            .frame(width: 10, height: 10)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    .annotationTitles(.hidden)
                 }
                 Marker(
                     radar.kind == .reported ? String(localized: "Sin confirmar") : radar.name,
@@ -322,6 +340,25 @@ enum MapRules {
         var strokeStyle: StrokeStyle {
             StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round, dash: dash)
         }
+
+        /// Wider dark casing beneath an average-speed section stroke so the orange line stays legible on the map.
+        var haloLineWidth: CGFloat? {
+            switch self {
+            case .averageSpeedSection: 5.5
+            case .mobileCorridor, .street: nil
+            }
+        }
+
+        var haloOpacity: Double? {
+            switch self {
+            case .averageSpeedSection: 0.67
+            case .mobileCorridor, .street: nil
+            }
+        }
+
+        var haloStrokeStyle: StrokeStyle? {
+            haloLineWidth.map { StrokeStyle(lineWidth: $0, lineCap: .round, lineJoin: .round) }
+        }
     }
 
     /// One radar to draw, and for a stretch the snapped road line when `roads.json` has one (never a 2-point straight
@@ -340,6 +377,13 @@ enum MapRules {
             case .mobileCorridor: return .mobileCorridor
             case .point: return nil
             }
+        }
+
+        /// Final road coordinate for an average-speed section with snapped road geometry, where an orange end-cap dot
+        /// marks the end of the section.
+        var endCapCoordinate: Coordinate? {
+            guard lineStyle == .averageSpeedSection else { return nil }
+            return line?.last
         }
 
         /// Where the marker sits: for a mobile corridor with snapped road geometry, the midpoint of the polyline so the

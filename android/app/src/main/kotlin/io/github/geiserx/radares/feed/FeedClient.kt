@@ -6,7 +6,9 @@
 package io.github.geiserx.radares.feed
 
 import io.github.geiserx.radares.core.Thresholds
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -25,6 +27,7 @@ class FeedHttpException(val status: Int) : IOException("HTTP $status")
 class FeedClient(
     private val url: URL = URL(FEED_URL),
     private val timeoutMs: Int = (Thresholds.feedTimeoutSeconds * 1000).toInt(),
+    private val maxBytes: Int? = null,
 ) : FeedSource {
     override fun fetch(ifNoneMatch: String?): FeedFetch {
         val connection = url.openConnection() as HttpURLConnection
@@ -39,7 +42,7 @@ class FeedClient(
             return when (val status = connection.responseCode) {
                 HttpURLConnection.HTTP_NOT_MODIFIED -> FeedFetch.NotModified
                 HttpURLConnection.HTTP_OK -> FeedFetch.Updated(
-                    connection.inputStream.use { it.readBytes() },
+                    connection.inputStream.use(::readBody),
                     connection.getHeaderField("ETag"),
                     connection.getHeaderField("Last-Modified"),
                 )
@@ -47,6 +50,19 @@ class FeedClient(
             }
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun readBody(input: InputStream): ByteArray {
+        val limit = maxBytes ?: return input.readBytes()
+        val body = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        while (true) {
+            val remaining = limit - body.size()
+            val count = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
+            if (count < 0) return body.toByteArray()
+            if (count > remaining) throw IOException("Response exceeds $limit bytes")
+            body.write(buffer, 0, count)
         }
     }
 

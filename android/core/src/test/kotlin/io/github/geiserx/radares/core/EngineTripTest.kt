@@ -196,6 +196,15 @@ class EngineTripTest {
     }
 
     @Test
+    fun aClockStepBackStartsANewSpeedBaseline() {
+        val estimator = SpeedEstimator()
+        estimator.speed(fix(600.0, 0.0))
+        assertEquals(20.0, estimator.speed(fix(610.0, 200.0))!!, 0.1)
+        assertNull(estimator.speed(fix(10.0, 300.0)))
+        assertEquals(15.0, estimator.speed(fix(20.0, 450.0))!!, 0.1)
+    }
+
+    @Test
     fun aDriveStartsFromPositionsWhenTheSpeedIsMissing() {
         val moving = DrivingDetector()
         assertEquals(1, (0 until 8).map { moving.ingest(fix(it.toDouble(), it * 10.0)) }.count { it == DriveSignal.STARTED })

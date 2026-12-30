@@ -62,7 +62,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.flowWithLifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.geiserx.radares.AppGraph
 import io.github.geiserx.radares.BuildConfig
@@ -453,10 +453,11 @@ fun rememberMapSession(graph: AppGraph): MapSession {
 }
 
 @Composable
-fun MapScreen(graph: AppGraph, session: MapSession) {
+fun MapScreen(graph: AppGraph, session: MapSession, clock: () -> Instant = Instant::now) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val locale = LocalConfiguration.current.locales[0]
+    val day by remember(clock) { madridDays(clock) }.collectAsStateWithLifecycle(null)
     val snapshot by graph.snapshot.collectAsState()
     val store by graph.feed.store.collectAsState()
     val driveOn by graph.driveOn.collectAsState()
@@ -511,12 +512,10 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
 
     // At most four times a second, however fast the finger moves; the last position always counts (conflate).
     // A new day in Madrid draws again too: an announcement may start or end with nothing else changed.
-    LaunchedEffect(session, locale, lifecycle) {
-        combine(session.viewport, graph.feed.store, graph.roads.roads, madridDays().flowWithLifecycle(lifecycle)) { box, radars, roads, _ ->
-            Triple(box, radars, roads)
-        }.conflate().collect { (box, radars, roads) ->
+    LaunchedEffect(session, locale, day) {
+        combine(session.viewport, graph.feed.store, graph.roads.roads, ::Triple).conflate().collect { (box, radars, roads) ->
             if (box == null || radars == null) return@collect
-            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, Instant.now()) { roads?.line(it) } }
+            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, clock()) { roads?.line(it) } }
             session.showRadars(visible, locale)
             delay(250)
         }
@@ -536,8 +535,8 @@ fun MapScreen(graph: AppGraph, session: MapSession) {
                 ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
             }
             MapCardView(
-                remember(access, snapshot, me, store, locale, lastKnown, locatingTimedOut) {
-                    mapCard(access, snapshot, me?.coordinate, store, Instant.now(), locale, lastKnown, locatingTimedOut)
+                remember(access, snapshot, me, store, locale, lastKnown, locatingTimedOut, day) {
+                    mapCard(access, snapshot, me?.coordinate, store, clock(), locale, lastKnown, locatingTimedOut)
                 },
                 onAppSettings = { openAppSettings(context) },
                 onLocationSettings = { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },

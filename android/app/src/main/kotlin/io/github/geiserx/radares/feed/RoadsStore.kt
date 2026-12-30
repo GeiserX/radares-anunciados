@@ -68,9 +68,10 @@ class RoadsStore(
     fun refresh() {
         loadIfNeeded()
         synchronized(lock) {
-            val meta = meta()
+            var meta = FeedMeta()
             val now = clock()
             try {
+                meta = meta()
                 val etag = if (file.isFile) meta.etag else null
                 when (val fetched = client.fetch(etag)) {
                     FeedFetch.NotModified -> {
@@ -94,7 +95,7 @@ class RoadsStore(
         }
     }
 
-    fun meta(): FeedMeta = if (metaFile.isFile) FeedMeta.decode(metaFile.readText()) else FeedMeta()
+    fun meta(): FeedMeta = if (metaFile.exists()) FeedMeta.decodeOrThrow(metaFile.readText()) else FeedMeta()
 
     private fun writeMeta(meta: FeedMeta) = swapIn(metaFile, meta.encode().toByteArray())
 

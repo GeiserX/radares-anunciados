@@ -90,15 +90,22 @@ class FusedPositionSource(
     override fun subscribe(onFix: (Fix) -> Unit, onFailure: () -> Unit) {
         // A stand-in already running stays until Play Services delivers.
         stopFused()
+        val subscribedAtNanos = elapsedRealtimeNanos()
         val cb = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 if (callback !== this) return
-                // An old cached location is no sign of life.
-                if (result.locations.any { clock().secondsSince(fixOf(it).timestamp) <= ForegroundLocation.FRESH_SECONDS }) {
-                    stopSilence()
-                    stopFallback()
+                for (location in result.locations) {
+                    deliver(location) { fix ->
+                        // A cached fix can place the map without proving that updates have started.
+                        if (location.elapsedRealtimeNanos >= subscribedAtNanos &&
+                            clock().secondsSince(fix.timestamp) <= ForegroundLocation.FRESH_SECONDS
+                        ) {
+                            stopSilence()
+                            stopFallback()
+                        }
+                        onFix(fix)
+                    }
                 }
-                result.locations.forEach { deliver(it, onFix) }
             }
 
             override fun onLocationAvailability(availability: LocationAvailability) {

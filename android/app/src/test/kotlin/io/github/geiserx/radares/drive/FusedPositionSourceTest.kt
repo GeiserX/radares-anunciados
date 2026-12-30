@@ -120,6 +120,21 @@ class FusedPositionSourceTest {
     }
 
     @Test
+    fun aRecentCachedFixCanPlaceTheMapWithoutCancellingTheWatchdog() {
+        subscribe()
+        val cachedFix = location(41.0, ageSeconds = 5)
+        fused(cachedFix)
+        fused(Location(cachedFix))
+        assertEquals(listOf(41.0), fixes.map { it.coordinate.latitude })
+        idle(10)
+        assertEquals(1, gpsListeners())
+        fused(location(41.1, ageSeconds = 12))
+        assertEquals("another pre-subscription fix keeps the fallback running", 1, gpsListeners())
+        fused(location(41.2))
+        assertEquals(0, gpsListeners())
+    }
+
+    @Test
     fun aRefusedRequestStartsTheStandInAtOnceAndANewRequestKeepsIt() {
         subscribe()
         answers.last().setException(IllegalStateException("17: API not available"))
@@ -178,8 +193,10 @@ class FusedPositionSourceTest {
         subscribe()
         fused(Location(same))
         assertEquals(1, fixes.size)
-        idle(2)
+        idle(10)
+        assertEquals("a duplicate at the subscription boundary is no sign of life", 1, gpsListeners())
         fused(location(41.0))
+        assertEquals(0, gpsListeners())
         assertEquals("a parked phone's next fix is a new one", 2, fixes.size)
     }
 

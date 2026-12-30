@@ -64,8 +64,8 @@ private fun announced(radars: List<Radar>, now: Instant): Announced? {
     val announced = radars.filter { it.kind == Kind.MOBILE_ANNOUNCED }
     if (announced.isEmpty()) return null
     val today = FeedDecoder.madridDay(now)
-    val lastDays = announced.mapNotNull { radar -> (radar.validTo ?: radar.validFrom)?.let(FeedDecoder::madridDay) }
-    return Announced(announced.count { it.isAlertable(now) }, lastDays.count { it < today }, lastDays.maxOrNull())
+    val endDays = announced.mapNotNull { it.validTo?.let(FeedDecoder::madridDay) }
+    return Announced(announced.count { it.isAlertable(now) }, endDays.count { it < today }, endDays.maxOrNull())
 }
 
 /** "3 activos hoy · 155 históricos", or "0 activos hoy · último hasta 27 dic". */

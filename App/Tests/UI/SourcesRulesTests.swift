@@ -89,4 +89,28 @@ final class SourcesRulesTests: XCTestCase {
         XCTAssertEqual(murcia.activeCount, 0)
         XCTAssertNotNil(murcia.statusLabel(locale: Locale(identifier: "es_ES")))
     }
+
+    func testNextMadridMidnightAdvancesAcrossRegularAndDSTDays() throws {
+        // 23:30 in Madrid on 30 Dec 2026: next midnight is 30 minutes later (31 Dec 00:00 CET).
+        let lateEvening = try XCTUnwrap(madrid.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 23, minute: 30)))
+        let expectedNext = day(2026, 12, 31)
+        XCTAssertEqual(SourcesRules.madridDay(for: lateEvening), day(2026, 12, 30))
+        XCTAssertEqual(SourcesRules.nextMadridMidnight(after: lateEvening), expectedNext)
+        XCTAssertEqual(SourcesRules.nextMadridMidnight(after: lateEvening).timeIntervalSince(lateEvening), 1_800, accuracy: 0.001)
+
+        // Exact midnight advances strictly to the following midnight.
+        XCTAssertEqual(SourcesRules.nextMadridMidnight(after: day(2026, 12, 30)), expectedNext)
+
+        // Spring-forward DST day in Europe/Madrid (29 Mar 2026, 23-hour day).
+        let springStart = day(2026, 3, 29)
+        let springNext = SourcesRules.nextMadridMidnight(after: springStart)
+        XCTAssertEqual(springNext, day(2026, 3, 30))
+        XCTAssertEqual(springNext.timeIntervalSince(springStart), 23 * 3_600, accuracy: 0.001)
+
+        // Fall-back DST day in Europe/Madrid (25 Oct 2026, 25-hour day).
+        let fallStart = day(2026, 10, 25)
+        let fallNext = SourcesRules.nextMadridMidnight(after: fallStart)
+        XCTAssertEqual(fallNext, day(2026, 10, 26))
+        XCTAssertEqual(fallNext.timeIntervalSince(fallStart), 25 * 3_600, accuracy: 0.001)
+    }
 }

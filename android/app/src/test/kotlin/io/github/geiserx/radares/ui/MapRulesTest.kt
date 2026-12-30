@@ -77,7 +77,9 @@ class MapRulesTest {
         assertTrue(card.lastKnown)
         assertEquals(2220, card.content.distanceMetres)
         assertEquals(card, card(me = null, store = store, lastKnown = there, timedOut = true), "a known place is worth more than the wait")
-        assertEquals(false, (card(store = store, lastKnown = there) as MapCard.Nearest).lastKnown, "a live position wins")
+        val live = card(store = store, lastKnown = there) as MapCard.Nearest
+        assertEquals(false, live.lastKnown)
+        assertEquals(1110, live.content.distanceMetres, "a live position wins")
         assertEquals(MapCard.NoneNearby(driving = false, lastKnown = true), card(me = null, lastKnown = there))
         assertEquals(MapCard.LoadingRadars, card(me = null, store = null, lastKnown = there))
         assertEquals(MapCard.NoPermission, card(LocationAccess.NO_PERMISSION, me = null, lastKnown = there))
@@ -137,7 +139,8 @@ class MapRulesTest {
         val corner = Geo.destination(me, 90.0, 1000.0)
         val road = listOf(me, corner, Geo.destination(corner, 0.0, 3000.0))
         val corridor = MapItem(stretch("c", Role.MOBILE_CORRIDOR), road)
-        assertEquals(1000.0, Geo.distance(corner, corridor.at), 2.0)
+        val expected = Geo.destination(corner, 0.0, 1000.0)
+        assertTrue(Geo.distance(expected, corridor.at) <= 2.0)
         assertEquals(me, MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), road).at)
     }
 

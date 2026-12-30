@@ -93,6 +93,30 @@ class RoadsStoreTest {
     }
 
     @Test
+    fun unreadableRoadMetadataKeepsTheRoadsAndTheSuccessfulFeedResult() {
+        val store = store()
+        val original = store.loadIfNeeded()!!
+        val repo = FeedRepository(FeedStore(dir), { FeedFetch.NotModified }, events, { now }, store)
+        val meta = File(dir, "roads.meta.json")
+        answer = { FeedFetch.Updated(newer, "v2", null) }
+        fun checkFailure() {
+            rows.clear()
+            assertEquals(RefreshResult.UNCHANGED, repo.refreshIfDue(io.github.geiserx.radares.core.feed.FeedRefreshPolicy.Trigger.MANUAL))
+            assertEquals(listOf("failed"), rows)
+            assertEquals("unset", asked)
+            assertSame(original, store.roads.value)
+            assertArrayEquals(snapshot, store.file.readBytes())
+        }
+        assertTrue(meta.mkdir()) // Reading a directory fails even when the tests run as root.
+        checkFailure()
+        assertTrue(meta.delete())
+        meta.writeText("{")
+        checkFailure()
+        store.refresh()
+        assertArrayEquals(newer, store.file.readBytes(), "the next refresh can recover")
+    }
+
+    @Test
     fun aBrokenFileGivesWayToTheSnapshotAndForgetsItsEtag() {
         File(dir, "roads.json").writeText("{\"version\":1")
         File(dir, "roads.meta.json").writeText(FeedMeta(etag = "\"v2\"").encode())

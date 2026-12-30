@@ -47,6 +47,13 @@ class SourceRowsTest {
     )
 
     @Test
+    fun anOpenEndedAnnouncementIsActiveAndNeverPastItsStartDate() {
+        val radar = announced(1, "2026-12-14", "2026-12-20").copy(validTo = null)
+        val row = sourceRows(listOf(radar), Instant.parse("2026-12-30T10:00:00Z")).single()
+        assertEquals(Announced(active = 1, past = 0, lastDay = null), row.announced)
+    }
+
+    @Test
     fun announcedRadarsCountTheOnesThatWarnToday() {
         val radars = listOf(
             announced(1, "2026-12-14", "2026-12-20"), announced(2, "2026-12-21", "2026-12-27"),

@@ -9,10 +9,12 @@ import SwiftUI
 
 struct SourcesView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var madridDay = SourcesRules.madridDay(for: Date())
 
     private var sources: [SourcesRules.Row] {
         guard let store = model.store else { return [] }
-        return SourcesRules.rows(from: store.all, on: Date())
+        return SourcesRules.rows(from: store.all, on: madridDay)
     }
 
     var body: some View {
@@ -50,11 +52,41 @@ struct SourcesView: View {
             }
         }
         .navigationTitle("Fuentes")
+        .task {
+            while !Task.isCancelled {
+                let now = Date()
+                let today = SourcesRules.madridDay(for: now)
+                if madridDay != today { madridDay = today }
+                let delay = max(1, SourcesRules.nextMadridMidnight(after: now).timeIntervalSince(now))
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                let today = SourcesRules.madridDay(for: Date())
+                if madridDay != today { madridDay = today }
+            }
+        }
     }
 }
 
 /// Pure rules for the Fuentes screen, testable without SwiftUI.
 enum SourcesRules {
+    /// Start of the Europe/Madrid calendar day containing `date`.
+    static func madridDay(for date: Date) -> Date {
+        FeedDecoder.madridCalendar.startOfDay(for: date)
+    }
+
+    /// Next Europe/Madrid midnight strictly after `date`, used to refresh `SourcesView` when the screen stays open
+    /// across midnight (including spring-forward and fall-back DST transitions).
+    static func nextMadridMidnight(after date: Date) -> Date {
+        let calendar = FeedDecoder.madridCalendar
+        let startOfToday = calendar.startOfDay(for: date)
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday) {
+            return calendar.startOfDay(for: tomorrow)
+        }
+        return startOfToday.addingTimeInterval(86_400)
+    }
     struct Row: Identifiable, Equatable, Sendable {
         let id: String
         let attributions: [String]

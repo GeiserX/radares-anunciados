@@ -6,15 +6,20 @@
 package io.github.geiserx.radares.feed
 
 import com.sun.net.httpserver.HttpServer
+import io.github.geiserx.radares.core.Thresholds
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLStreamHandler
 
 class FeedClientTest {
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -57,6 +62,27 @@ class FeedClientTest {
         assertEquals("\"v1\"", r.etag)
         assertEquals("Thu, 23 Oct 2026 10:00:00 GMT", r.lastModified)
         assertEquals("application/geo+json, application/json", lastAccept)
+    }
+
+    @Test
+    fun theRoadClientStopsAtTheFirstExtraByteEvenWithoutAContentLength() {
+        val limit = Thresholds.roadsMaxBytes
+        val body = ByteArrayInputStream(ByteArray(limit + 1000))
+        val url = URL(null, "https://example.invalid/roads.json", object : URLStreamHandler() {
+            override fun openConnection(url: URL) = object : HttpURLConnection(url) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getResponseCode() = HTTP_OK
+                override fun getInputStream() = body
+            }
+        })
+        val roads = RoadsClient(url)
+        assertThrows<IOException> { roads.fetch(null) }
+        assertEquals(999, body.available(), "the rest of the stream must be left unread")
+        body.reset()
+        body.skip(1000)
+        assertEquals(limit, (roads.fetch(null) as FeedFetch.Updated).body.size)
     }
 
     @Test

@@ -19,9 +19,10 @@ class SpeedEstimator {
     /// The speed of `fix` in m/s, null when the platform gave none and the positions do not tell. Every fix goes through
     /// here once, in order: it is also the baseline of the next ones.
     fun speed(fix: Fix): Double? {
+        // After a backward clock step, start a new baseline on the corrected clock.
+        if (recent.isNotEmpty() && fix.timestamp.isBefore(recent.last().timestamp)) recent.clear()
         recent.removeAll { fix.timestamp.secondsSince(it.timestamp) > Thresholds.courseFallbackMaxWindowSeconds }
         val earlier = recent.toList()
-        // A late, older fix is no baseline for the ones after it.
         if (earlier.isEmpty() || earlier.last().timestamp.isBefore(fix.timestamp)) recent.add(fix)
         val platform = fix.speed
         if (platform != null && platform >= 0) return platform

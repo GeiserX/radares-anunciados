@@ -31,9 +31,11 @@ data class FeedMeta(
     companion object {
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+        fun decodeOrThrow(text: String): FeedMeta = json.decodeFromString(serializer(), text)
+
         /// A missing or unreadable file reads as an empty meta: the next refresh asks for the feed.
         fun decode(text: String): FeedMeta = try {
-            json.decodeFromString(serializer(), text)
+            decodeOrThrow(text)
         } catch (e: Exception) {
             FeedMeta()
         }

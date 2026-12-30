@@ -126,6 +126,15 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(sectionItem.lineStyle?.lineWidth, 3.5)
         XCTAssertEqual(sectionItem.lineStyle?.opacity, 0.85)
         XCTAssertEqual(sectionItem.lineStyle?.dash, [])
+        XCTAssertEqual(sectionItem.lineStyle?.haloLineWidth, 5.5)
+        XCTAssertEqual(sectionItem.lineStyle?.haloOpacity, 0.67)
+        XCTAssertNotNil(sectionItem.lineStyle?.haloStrokeStyle)
+        XCTAssertEqual(sectionItem.endCapCoordinate, end, "average-speed section places end-cap dot at final road coordinate")
+
+        XCTAssertNil(corridorItem.lineStyle?.haloLineWidth)
+        XCTAssertNil(corridorItem.lineStyle?.haloOpacity)
+        XCTAssertNil(corridorItem.lineStyle?.haloStrokeStyle)
+        XCTAssertNil(corridorItem.endCapCoordinate, "mobile corridor must not get an end-cap dot")
 
         let streetItems = MapRules.nearby(
             store: RadarStore(radars: [streetPoint("s1", metres: 0), streetPoint("s2", metres: 400)]),
@@ -137,6 +146,18 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(streetItem.lineStyle?.lineWidth, 2.5)
         XCTAssertEqual(streetItem.lineStyle?.opacity, 0.45)
         XCTAssertEqual(streetItem.lineStyle?.dash, [4, 4])
+        XCTAssertNil(streetItem.lineStyle?.haloLineWidth)
+        XCTAssertNil(streetItem.lineStyle?.haloStrokeStyle)
+        XCTAssertNil(streetItem.endCapCoordinate, "announced street must not get an end-cap dot")
+
+        let unmatchedSection = MapRules.nearby(
+            store: RadarStore(radars: [stretch("section-no-road", from: leon, to: end, role: .averageSpeedSection, source: "dgt")]),
+            centre: leon,
+            on: today
+        ) { _ in nil }
+        let unmatchedSectionItem = try XCTUnwrap(unmatchedSection.first)
+        XCTAssertNil(unmatchedSectionItem.line)
+        XCTAssertNil(unmatchedSectionItem.endCapCoordinate, "average-speed section without road geometry has no end-cap dot")
     }
 
     /// A stretch with a road line draws the road, not the chord; a bowed road that comes into the box while the
