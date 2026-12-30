@@ -33,6 +33,9 @@ interface AppEvents {
     fun feedChecked(etag: String?, notModified: Boolean) {}
     fun feedUpdated(count: Int, etag: String?) {}
     fun feedFailed(error: String) {}
+    fun roadsChecked(etag: String?, notModified: Boolean) {}
+    fun roadsUpdated(count: Int, etag: String?) {}
+    fun roadsFailed(error: String) {}
     fun bgTaskRan(expired: Boolean) {}
     /** A free-text Android row (a refused service start, a drive resumed after a process restart). */
     fun note(text: String) {}

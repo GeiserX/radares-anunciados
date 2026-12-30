@@ -26,6 +26,8 @@ class FeedRepository(
     private val client: FeedSource,
     private val events: AppEvents,
     private val clock: () -> Instant = Instant::now,
+    /** The road sidecar, asked for each time the feed answered. */
+    private val roads: RoadsStore? = null,
 ) {
     private val current = MutableStateFlow<RadarStore?>(null)
     private val lock = Any()
@@ -64,7 +66,14 @@ class FeedRepository(
     /** One conditional GET; returns true when a new body was installed. */
     fun refresh(): Boolean = download(countFailure = true) == RefreshResult.UPDATED
 
-    private fun download(countFailure: Boolean): RefreshResult = synchronized(lock) {
+    private fun download(countFailure: Boolean): RefreshResult {
+        val result = downloadFeed(countFailure)
+        // Outside the feed's lock, and only after an answer: whatever happens to the roads, the feed's result stands.
+        if (result == RefreshResult.UPDATED || result == RefreshResult.UNCHANGED) roads?.refresh()
+        return result
+    }
+
+    private fun downloadFeed(countFailure: Boolean): RefreshResult = synchronized(lock) {
         var meta = files.readMeta()
         val now = clock()
         // Without a feed on disk an ETag would get a 304 and nothing to keep.

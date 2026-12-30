@@ -86,14 +86,14 @@ android {
     }
 
     sourceSets {
-        // The bundled feed snapshot is the iOS app's file, copied at build time: one snapshot in git.
+        // The bundled feed and road snapshots are the iOS app's files, copied at build time: one snapshot in git.
         getByName("main").assets.directories.add(layout.buildDirectory.dir("generated/snapshot").get().asFile.path)
     }
 }
 
 val copyFeedSnapshot by tasks.registering(Sync::class) {
     from(rootDir.resolve("../App/Sources/Resources")) {
-        include("feed-snapshot.geojson", "feed-snapshot.date")
+        include("feed-snapshot.geojson", "feed-snapshot.date", "roads-snapshot.json")
     }
     into(layout.buildDirectory.dir("generated/snapshot"))
 }

@@ -16,7 +16,9 @@ import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
+import io.github.geiserx.radares.core.model.Role
 import io.github.geiserx.radares.core.phrasing.Phrasing
+import io.github.geiserx.radares.core.roads.Polyline
 import io.github.geiserx.radares.drive.LocationAccess
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -41,12 +43,33 @@ const val MAX_MARKERS = 250
 /** Cells across the visible box once it holds too many radars: 15 x 15 at most, under MAX_MARKERS. */
 private const val CELLS = 14
 
+/** Zoomed out further than this the corridors' lines cover the map: only their markers stay. */
+const val CORRIDOR_LINE_ZOOM = 10.5
+
 /**
- * One radar to draw, and the points of its line: the two ends of a stretch, or every point of an announced street that
- * the feed publishes as several radars (`radar` is then the middle one).
+ * One radar to draw, and the points of its line: the road under a stretch, or every point of an announced street that
+ * the feed publishes as several radars (`radar` is then the middle one). A stretch whose road is not known has no line:
+ * the feed gives its two ends, and a straight line between them crosses fields and not the road.
  */
 data class MapItem(val radar: Radar, val line: List<Coordinate>? = null) {
     val isStreet: Boolean get() = line != null && radar.end == null
+
+    /** Kilometres of road where a mobile radar may stand anywhere, not a camera at each end. */
+    val isCorridor: Boolean get() = line != null && radar.end != null && radar.role == Role.MOBILE_CORRIDOR
+
+    /** Where the marker stands: a corridor has no start that matters, so halfway along its road. */
+    val at: Coordinate by lazy { if (isCorridor) Polyline.midpoint(line!!) else radar.start }
+}
+
+/** How an item's line is drawn. `dashDp` is the drawn and the empty length; `ends`: a dark casing and a dot at the far end. */
+data class LineStyle(val color: Int, val alpha: Int, val widthDp: Float, val dashDp: List<Float>? = null, val ends: Boolean = false)
+
+/** Null without a line. The section between two cameras stands out; where a radar only may be is a hint. */
+fun lineStyle(item: MapItem): LineStyle? = when {
+    item.line == null -> null
+    item.isStreet -> LineStyle(0xFF0A84FF.toInt(), alpha = 115, widthDp = 2.5f, dashDp = listOf(4f, 6f))
+    item.isCorridor -> LineStyle(0xFFFF9F0A.toInt(), alpha = 115, widthDp = 2.5f, dashDp = listOf(10f, 6f))
+    else -> LineStyle(0xFFFF9F0A.toInt(), alpha = 217, widthDp = 3.5f, ends = true)
 }
 
 /**
@@ -92,15 +115,16 @@ private fun inOrder(points: List<Coordinate>, centre: Coordinate): List<Coordina
 
 /**
  * The radars to draw in `box` at `now`: the ones that can warn, plus the unconfirmed reports (grey, never warned). An
- * expired or inactive radar is not drawn. An announced street of several points is one item. A stretch or a street counts
- * when its own box touches the visible one. Zoomed out over too many, one radar per grid cell stays; the grid is fixed to
- * the ground, so panning does not reshuffle them.
+ * expired or inactive radar is not drawn. An announced street of several points is one item. `roadLine` gives the
+ * road under a stretch, null when it is not known. A stretch or a street counts when its line's box touches the
+ * visible one. Zoomed out over too many, one radar per grid cell stays; the grid is fixed to the ground, so panning
+ * does not reshuffle them.
  */
-fun visibleItems(store: RadarStore, box: MapBox, now: Instant): List<MapItem> {
+fun visibleItems(store: RadarStore, box: MapBox, now: Instant, roadLine: (String) -> List<Coordinate>? = { null }): List<MapItem> {
     val shown = store.all.filter { it.isAlertable(now) || (it.active && it.kind == Kind.REPORTED) }
     val streets = announcedStreets(shown)
     val inside = shown.mapNotNull { r ->
-        val item = if (r.id in streets) MapItem(r, streets[r.id] ?: return@mapNotNull null) else MapItem(r, r.end?.let { listOf(r.start, it) })
+        val item = if (r.id in streets) MapItem(r, streets[r.id] ?: return@mapNotNull null) else MapItem(r, r.end?.let { roadLine(r.id) })
         val points = item.line ?: listOf(r.start)
         item.takeIf {
             points.maxOf { it.latitude } >= box.south && points.minOf { it.latitude } <= box.north &&
@@ -110,10 +134,10 @@ fun visibleItems(store: RadarStore, box: MapBox, now: Instant): List<MapItem> {
     if (inside.size <= MAX_MARKERS) return inside
     val latStep = cellSize(box.north - box.south)
     val lonStep = cellSize(box.east - box.west)
-    return inside.distinctBy { (r) ->
-        // A stretch that starts outside counts in the edge cell, so the cells stay bounded.
-        floor(r.start.latitude.coerceIn(box.south, box.north) / latStep) to
-            floor(r.start.longitude.coerceIn(box.west, box.east) / lonStep)
+    return inside.distinctBy {
+        // A stretch with its marker outside counts in the edge cell, so the cells stay bounded.
+        floor(it.at.latitude.coerceIn(box.south, box.north) / latStep) to
+            floor(it.at.longitude.coerceIn(box.west, box.east) / lonStep)
     }
 }
 
@@ -136,34 +160,48 @@ sealed interface MapCard {
     /** What the engine is warning about, or its pause. */
     data class Drive(val content: DriveContent) : MapCard
 
-    /** The nearest radar that can warn, within Thresholds.mapRadiusM. */
-    data class Nearest(val content: DriveContent, val driving: Boolean) : MapCard
-    data class NoneNearby(val driving: Boolean) : MapCard
+    /** The nearest radar that can warn, within Thresholds.mapRadiusM. `lastKnown`: of where the phone was, not of where it is. */
+    data class Nearest(val content: DriveContent, val driving: Boolean, val lastKnown: Boolean = false) : MapCard
+    data class NoneNearby(val driving: Boolean, val lastKnown: Boolean = false) : MapCard
     data object NoPermission : MapCard
     data object LocationOff : MapCard
     data object Locating : MapCard
+
+    /** Still no position after LOCATING_TIMEOUT_MILLIS, and none from before. */
+    data object NoSignal : MapCard
     data object LoadingRadars : MapCard
 }
 
-/** `drive` is null when no drive runs; `me` is the newest position, null until there is one. */
-fun mapCard(access: LocationAccess, drive: DriveSnapshot?, me: Coordinate?, store: RadarStore?, now: Instant, locale: Locale): MapCard {
+/** This long without a position is no longer "finding it". */
+const val LOCATING_TIMEOUT_MILLIS = 20_000L
+
+/**
+ * `drive` is null when no drive runs; `me` is the newest position, null until there is one. Until then the card answers
+ * for `lastKnown`, where the phone was last, and says so.
+ */
+fun mapCard(
+    access: LocationAccess, drive: DriveSnapshot?, me: Coordinate?, store: RadarStore?, now: Instant, locale: Locale,
+    lastKnown: Coordinate? = null, locatingTimedOut: Boolean = false,
+): MapCard {
     val content = drive?.content
     if (content != null && (content.phase != DrivePhase.WATCHING || content.distanceMetres != null)) return MapCard.Drive(content)
     if (access == LocationAccess.NO_PERMISSION) return MapCard.NoPermission
     if (access == LocationAccess.SERVICES_OFF) return MapCard.LocationOff
-    if (me == null) return MapCard.Locating
+    val around = me ?: lastKnown ?: return if (locatingTimedOut) MapCard.NoSignal else MapCard.Locating
     if (store == null) return MapCard.LoadingRadars
-    val nearest = store.candidates(me, Thresholds.mapRadiusM, now).firstOrNull() ?: return MapCard.NoneNearby(driving = drive != null)
+    val nearest = store.candidates(around, Thresholds.mapRadiusM, now).firstOrNull()
+        ?: return MapCard.NoneNearby(driving = drive != null, lastKnown = me == null)
     return MapCard.Nearest(
         DriveContent(
             phase = DrivePhase.WATCHING,
             kindSymbol = "",
             title = Phrasing.kindTitle(nearest, locale),
             subtitle = Phrasing.subtitle(nearest, locale),
-            distanceMetres = (RadarStore.distance(me, nearest) / 10).roundToInt() * 10,
+            distanceMetres = (RadarStore.distance(around, nearest) / 10).roundToInt() * 10,
             limit = nearest.maxspeed,
             updatedAt = now,
         ),
         driving = drive != null,
+        lastKnown = me == null,
     )
 }

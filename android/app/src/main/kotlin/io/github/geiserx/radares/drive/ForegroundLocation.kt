@@ -12,10 +12,16 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.edit
 import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationAvailability
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -37,49 +43,158 @@ interface PositionSource {
     /** The cached location, then one fresh fix. */
     fun once(onFix: (Fix) -> Unit)
 
-    /** Updates every few seconds until `stop`. */
-    fun subscribe(onFix: (Fix) -> Unit)
+    /** Updates every few seconds until `stop`. `onFailure`: the request was refused, and asking again is up to the caller. */
+    fun subscribe(onFix: (Fix) -> Unit, onFailure: () -> Unit)
     fun stop()
 }
 
-class FusedPositionSource(context: Context, private val onFailure: (String) -> Unit) : PositionSource {
-    private val client by lazy { LocationServices.getFusedLocationProviderClient(context) }
+/**
+ * Play Services, and the phone's own LocationManager while Play Services gives nothing: a refused request, or no fresh
+ * fix in the first ten seconds. The first fresh one from Play Services ends the stand-in.
+ */
+class FusedPositionSource(
+    private val context: Context,
+    fused: () -> FusedLocationProviderClient = { LocationServices.getFusedLocationProviderClient(context) },
+    private val clock: () -> Instant = Instant::now,
+    private val elapsedRealtimeNanos: () -> Long = SystemClock::elapsedRealtimeNanos,
+    private val note: (String) -> Unit,
+) : PositionSource {
+    private val client by lazy(fused)
+    private val main = Handler(Looper.getMainLooper())
+    private val repeats = RepeatFilter()
     private var callback: LocationCallback? = null
+    private var fallback: LocationListener? = null
+    private var silence: Runnable? = null
+    private var available: Boolean? = null
 
-    @SuppressLint("MissingPermission")
-    override fun once(onFix: (Fix) -> Unit) = guarded("current location") {
-        val deliver = { location: Location? -> if (location != null) onFix(FusedLocationSource.toFix(location, stationary = false)) }
-        client.lastLocation.addOnSuccessListener { deliver(it) }
-        client.getCurrentLocation(currentRequest(), null)
-            .addOnSuccessListener { deliver(it) }
-            .addOnFailureListener { onFailure("current location: ${it.message}") }
+    private fun fixOf(location: Location) = FusedLocationSource.toFix(location, stationary = false, clock, elapsedRealtimeNanos)
+
+    private fun deliver(location: Location, onFix: (Fix) -> Unit) {
+        if (!repeats.isRepeat(location)) onFix(fixOf(location))
     }
 
     @SuppressLint("MissingPermission")
-    override fun subscribe(onFix: (Fix) -> Unit) = guarded("foreground updates") {
-        stop()
+    override fun once(onFix: (Fix) -> Unit) {
+        try {
+            client.lastLocation.addOnSuccessListener { if (it != null) deliver(it, onFix) }
+            client.getCurrentLocation(currentRequest(), null)
+                .addOnSuccessListener { if (it != null) deliver(it, onFix) else note("current location: none before the timeout") }
+                .addOnFailureListener { note("current location: ${it.message}") }
+        } catch (e: SecurityException) {
+            // The permission can be revoked between the check and the call.
+            note("current location: SecurityException: ${e.message}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun subscribe(onFix: (Fix) -> Unit, onFailure: () -> Unit) {
+        // A stand-in already running stays until Play Services delivers.
+        stopFused()
+        val subscribedAtNanos = elapsedRealtimeNanos()
         val cb = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) =
-                result.locations.forEach { onFix(FusedLocationSource.toFix(it, stationary = false)) }
+            override fun onLocationResult(result: LocationResult) {
+                if (callback !== this) return
+                for (location in result.locations) {
+                    deliver(location) { fix ->
+                        // A cached fix can place the map without proving that updates have started.
+                        if (location.elapsedRealtimeNanos >= subscribedAtNanos &&
+                            clock().secondsSince(fix.timestamp) <= ForegroundLocation.FRESH_SECONDS
+                        ) {
+                            stopSilence()
+                            stopFallback()
+                        }
+                        onFix(fix)
+                    }
+                }
+            }
+
+            override fun onLocationAvailability(availability: LocationAvailability) {
+                if (callback !== this || available == availability.isLocationAvailable) return
+                available = availability.isLocationAvailable
+                note("available: $available")
+            }
         }
         callback = cb
-        client.requestLocationUpdates(updatesRequest(), cb, Looper.getMainLooper())
-            .addOnFailureListener { onFailure("foreground updates: ${it.message}") }
+        val failed = { reason: String ->
+            // The answer to an earlier request says nothing about this one.
+            if (callback === cb) {
+                stopFused()
+                note("foreground updates: $reason")
+                startFallback(onFix)
+                onFailure()
+            }
+        }
+        silence = Runnable {
+            note("no fix from Play Services in ${SILENCE_MILLIS / 1000} s")
+            startFallback(onFix)
+        }.also { main.postDelayed(it, SILENCE_MILLIS) }
+        try {
+            client.requestLocationUpdates(updatesRequest(), cb, Looper.getMainLooper()).addOnFailureListener { failed("${it.message}") }
+        } catch (e: SecurityException) {
+            failed("SecurityException: ${e.message}")
+        }
     }
 
     override fun stop() {
+        stopFused()
+        stopFallback()
+    }
+
+    private fun stopFused() {
+        stopSilence()
         callback?.let { client.removeLocationUpdates(it) }
         callback = null
     }
 
-    /** The permission can be revoked between the check and the call. */
-    private inline fun guarded(what: String, block: () -> Unit) = try {
-        block()
-    } catch (e: SecurityException) {
-        onFailure("$what: SecurityException: ${e.message}")
+    private fun stopSilence() {
+        silence?.let(main::removeCallbacks)
+        silence = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startFallback(onFix: (Fix) -> Unit) {
+        if (fallback != null) return
+        val manager = context.getSystemService(LocationManager::class.java) ?: return
+        // Not a lambda: before Android 11 the other three have no default, and calling one would crash.
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                if (fallback === this) deliver(location, onFix)
+            }
+
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+        }
+        fallback = listener
+        val cached = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).mapNotNull { provider ->
+            try {
+                if (provider !in manager.allProviders) return@mapNotNull null
+                manager.requestLocationUpdates(provider, UPDATE_MILLIS, 0f, listener, Looper.getMainLooper())
+                note("LocationManager: $provider started")
+                manager.getLastKnownLocation(provider)
+            } catch (e: SecurityException) {
+                // GPS asks for the precise permission; the network does with the approximate one.
+                note("LocationManager: $provider: SecurityException: ${e.message}")
+                null
+            } catch (e: IllegalArgumentException) {
+                note("LocationManager: $provider: ${e.message}")
+                null
+            }
+        }
+        cached.maxByOrNull { it.elapsedRealtimeNanos }?.let { deliver(it, onFix) }
+    }
+
+    private fun stopFallback() {
+        fallback?.let { context.getSystemService(LocationManager::class.java)?.removeUpdates(it) }
+        fallback = null
     }
 
     companion object {
+        private const val UPDATE_MILLIS = 2_000L
+        internal const val SILENCE_MILLIS = 10_000L
+
         /** Wi-Fi and cell towers answer indoors, where GPS may never do; the updates refine it. */
         internal fun currentRequest(): CurrentLocationRequest = CurrentLocationRequest.Builder()
             .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
@@ -87,7 +202,7 @@ class FusedPositionSource(context: Context, private val onFailure: (String) -> U
             .build()
 
         /** GPS accuracy when there is some, but a rough first fix is delivered and not held back. */
-        internal fun updatesRequest(): LocationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+        internal fun updatesRequest(): LocationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, UPDATE_MILLIS)
             .setMinUpdateIntervalMillis(1000L)
             .setWaitForAccurateLocation(false)
             .build()
@@ -104,6 +219,8 @@ class ForegroundLocation(
     private val armFence: (Coordinate) -> Unit,
     private val startDrive: () -> Unit,
     private val clock: () -> Instant = Instant::now,
+    /** A row for the event log. */
+    private val note: (String) -> Unit = {},
 ) {
     private val current = MutableStateFlow<Fix?>(null)
 
@@ -123,6 +240,9 @@ class ForegroundLocation(
     private var fenceRetrySeconds = FENCE_RETRY_SECONDS
 
     private val main = Handler(Looper.getMainLooper())
+    private var retrySeconds = SUBSCRIBE_RETRY_SECONDS
+    private val retry = Runnable { subscribe() }
+    private val rejectedAt = HashMap<String, Instant>()
 
     /** Fixes can stop while the map stays open (a garage, a tunnel): the last one must not pass for "here" for ever. */
     private val expiry = object : Runnable {
@@ -132,18 +252,31 @@ class ForegroundLocation(
         }
     }
 
-    /** The map came to the front (or the permission arrived while it was there). */
-    fun start() {
-        if (!permitted()) return
+    /** The map came to the front (or the permission arrived while it was there). False: not permitted, nothing runs. */
+    fun start(): Boolean {
+        if (!permitted()) return false
         dropStale()
         source.once(::receive)
-        source.subscribe(::receive)
+        retrySeconds = SUBSCRIBE_RETRY_SECONDS
+        subscribe()
         main.removeCallbacks(expiry)
         main.postDelayed(expiry, EXPIRY_CHECK_MILLIS)
+        return true
+    }
+
+    /** A refused request is made again, less and less often, for as long as the map is shown. */
+    private fun subscribe() {
+        main.removeCallbacks(retry)
+        source.subscribe(::receive) {
+            main.removeCallbacks(retry)
+            main.postDelayed(retry, retrySeconds * 1000)
+            retrySeconds = minOf(retrySeconds * 2, SUBSCRIBE_RETRY_MAX_SECONDS)
+        }
     }
 
     fun stop() {
         source.stop()
+        main.removeCallbacks(retry)
         main.removeCallbacks(expiry)
         flushKnownAt()
         speeds = SpeedEstimator()
@@ -169,22 +302,25 @@ class ForegroundLocation(
     }
 
     internal fun receive(fix: Fix) {
-        validKnownAt()?.let { if (fix.timestamp.isBefore(it)) return }
         if (clock().secondsSince(fix.timestamp) > FRESH_SECONDS) {
             // The phone's cached location of an earlier hour: good enough to open the map on, not to call "here".
             if (current.value == null) rememberPlace(fix)
+            reject("too old", fix)
             return
         }
-        val prev = current.value
+        // One from the clock's future was stamped before the clock was set back: it says nothing about the order.
+        val prev = current.value?.takeIf { !it.timestamp.isAfter(clock()) }
         if (prev != null) {
-            if (!prev.timestamp.isBefore(fix.timestamp)) return
+            if (!prev.timestamp.isBefore(fix.timestamp)) return reject("older than the one shown", fix)
             // Do not let a rough balanced/cell fix pull the dot away from a fresh, tighter GPS fix inside its error circle.
             if (clock().secondsSince(prev.timestamp) <= FRESH_SECONDS &&
                 fix.horizontalAccuracy > GOOD_ACCURACY_M &&
                 prev.horizontalAccuracy < fix.horizontalAccuracy &&
                 Geo.distance(prev.coordinate, fix.coordinate) <= fix.horizontalAccuracy
-            ) return
+            ) return reject("rougher than the one shown", fix)
         }
+        // The dot shows any fresh fix; the remembered place and the fence only move forward in time.
+        val behindKnown = validKnownAt()?.let { fix.timestamp.isBefore(it) } == true
         current.value = fix
         rememberPlace(fix)
 
@@ -201,8 +337,17 @@ class ForegroundLocation(
             return
         }
         // Moving: the fence would be armed where the car no longer is a second later.
-        if ((speed ?: 0.0) >= Thresholds.resumeSpeedMps) return
+        if ((speed ?: 0.0) >= Thresholds.resumeSpeedMps || behindKnown) return
         keepFenceAt(fix.coordinate)
+    }
+
+    /** At most one row a minute per reason: indoors a rough fix is turned down every few seconds. */
+    private fun reject(reason: String, fix: Fix) {
+        val now = clock()
+        val last = rejectedAt[reason]
+        if (last != null && now.secondsSince(last) in 0.0..REJECT_LOG_SECONDS) return
+        rejectedAt[reason] = now
+        note("fix rejected, $reason: ${now.secondsSince(fix.timestamp).toLong()} s old, ${fix.horizontalAccuracy.toInt()} m")
     }
 
     /** Arms the parked fence here unless one is registered near; a registration that failed is tried again, less and less often. */
@@ -278,6 +423,11 @@ class ForegroundLocation(
         private const val REMEMBER_STEP_M = 50.0
         private const val REMEMBER_AT_STEP_SECONDS = 60.0
         private const val EXPIRY_CHECK_MILLIS = 5_000L
+        private const val REJECT_LOG_SECONDS = 60.0
+
+        /** The wait after a refused request for updates, doubled each time. */
+        const val SUBSCRIBE_RETRY_SECONDS = 5L
+        const val SUBSCRIBE_RETRY_MAX_SECONDS = 60L
 
         /** The wait after a fence registration, doubled each time it is found failed. */
         const val FENCE_RETRY_SECONDS = 30L

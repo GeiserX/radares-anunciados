@@ -31,14 +31,32 @@ struct MapView: View {
             UserAnnotation()
             ForEach(items) { item in
                 let radar = item.radar
-                if let line = item.line {
-                    MapPolyline(coordinates: line.map(\.cl))
-                        .stroke(radar.kind.color.opacity(item.isStreet ? 0.45 : 1), lineWidth: 4)
+                if let line = item.line, let style = item.lineStyle {
+                    let coordinates = line.map(\.cl)
+                    if let haloStyle = style.haloStrokeStyle, let haloOpacity = style.haloOpacity {
+                        MapPolyline(coordinates: coordinates)
+                            .stroke(.black.opacity(haloOpacity), style: haloStyle)
+                    }
+                    MapPolyline(coordinates: coordinates)
+                        .stroke(radar.kind.color.opacity(style.opacity), style: style.strokeStyle)
+                }
+                if let endCap = item.endCapCoordinate {
+                    Annotation("", coordinate: endCap.cl, anchor: .center) {
+                        Circle()
+                            .fill(radar.kind.color)
+                            .overlay {
+                                Circle().stroke(.black.opacity(0.67), lineWidth: 1)
+                            }
+                            .frame(width: 10, height: 10)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    .annotationTitles(.hidden)
                 }
                 Marker(
                     radar.kind == .reported ? String(localized: "Sin confirmar") : radar.name,
                     systemImage: radar.kind.symbol,
-                    coordinate: radar.start.cl
+                    coordinate: item.markerCoordinate.cl
                 )
                     .tint(radar.kind.color)
             }
@@ -290,13 +308,101 @@ enum MapRules {
         old.map { Geo.distance($0, new) >= movedMetres } ?? true
     }
 
-    /// One radar to draw, and for a stretch the coordinates of its line (the road when there is one, else the chord). An
-    /// announced street published as several points is one item: its middle point, and a line through all of them.
+    /// Visual styling of a drawn polyline on the map, distinguishing fixed average-speed sections from translucent
+    /// dashed mobile corridors and announced streets.
+    enum LineStyle: Equatable, Sendable {
+        case averageSpeedSection
+        case mobileCorridor
+        case street
+
+        var lineWidth: CGFloat {
+            switch self {
+            case .averageSpeedSection: 3.5
+            case .mobileCorridor, .street: 2.5
+            }
+        }
+
+        var opacity: Double {
+            switch self {
+            case .averageSpeedSection: 0.85
+            case .mobileCorridor, .street: 0.45
+            }
+        }
+
+        var dash: [CGFloat] {
+            switch self {
+            case .averageSpeedSection: []
+            case .mobileCorridor: [8, 6]
+            case .street: [4, 4]
+            }
+        }
+
+        var strokeStyle: StrokeStyle {
+            StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round, dash: dash)
+        }
+
+        /// Wider dark casing beneath an average-speed section stroke so the orange line stays legible on the map.
+        var haloLineWidth: CGFloat? {
+            switch self {
+            case .averageSpeedSection: 5.5
+            case .mobileCorridor, .street: nil
+            }
+        }
+
+        var haloOpacity: Double? {
+            switch self {
+            case .averageSpeedSection: 0.67
+            case .mobileCorridor, .street: nil
+            }
+        }
+
+        var haloStrokeStyle: StrokeStyle? {
+            haloLineWidth.map { StrokeStyle(lineWidth: $0, lineCap: .round, lineJoin: .round) }
+        }
+    }
+
+    /// One radar to draw, and for a stretch the snapped road line when `roads.json` has one (never a 2-point straight
+    /// chord). An announced street published as several points is one item: its middle point, and a line through all of them.
     struct Item: Identifiable, Equatable {
         let radar: Radar
         let line: [Coordinate]?
         var id: String { radar.id }
         var isStreet: Bool { radar.end == nil && line != nil }
+
+        var lineStyle: LineStyle? {
+            guard line != nil else { return nil }
+            if isStreet { return .street }
+            switch radar.role {
+            case .averageSpeedSection: return .averageSpeedSection
+            case .mobileCorridor: return .mobileCorridor
+            case .point: return nil
+            }
+        }
+
+        /// Final road coordinate for an average-speed section with snapped road geometry, where an orange end-cap dot
+        /// marks the end of the section.
+        var endCapCoordinate: Coordinate? {
+            guard lineStyle == .averageSpeedSection else { return nil }
+            return line?.last
+        }
+
+        /// Where the marker sits: for a mobile corridor with snapped road geometry, the midpoint of the polyline so the
+        /// pin sits on the middle of the corridor rather than an off-screen endpoint; otherwise `radar.start`.
+        var markerCoordinate: Coordinate {
+            if radar.role == .mobileCorridor, let line, let mid = MapRules.midpoint(of: line) {
+                return mid
+            }
+            return radar.start
+        }
+    }
+
+    /// Arc-length midpoint along a polyline, falling back to the middle vertex if all vertices coincide.
+    static func midpoint(of line: [Coordinate]) -> Coordinate? {
+        guard !line.isEmpty else { return nil }
+        if let polyline = Polyline(vertices: line) {
+            return polyline.coordinate(atAlong: polyline.length / 2)
+        }
+        return line[line.count / 2]
     }
 
     /// The announced streets among `radars` that the feed publishes as several points: same source, name and first day,
@@ -355,9 +461,10 @@ enum MapRules {
     }
 
     /// Radars inside a box of `radius` around `centre` (a box, not a circle: cheaper, and the screen is a box). A point
-    /// is kept when it is inside the box. A line is kept when an end is inside, or when its line passes within the box's
-    /// half-diagonal of the centre: a corridor is often longer than the box, and a car in its middle must see it.
-    /// `roadLine(id)` gives the road under a stretch when one is known; the map then draws it instead of the chord.
+    /// is kept when it is inside the box. A stretch with a snapped road line from `roads.json` is kept when an end is
+    /// inside or when its road passes within the box's half-diagonal of the centre: a corridor is often longer than the
+    /// box, and a car in its middle must see it. Without a snapped road line, no straight crow-flies chord is drawn:
+    /// only the marker at `start` is shown when inside the box.
     static func nearby(
         store: RadarStore,
         centre: Coordinate,
@@ -399,12 +506,13 @@ enum MapRules {
             guard let end = radar.end else {
                 return inBox(radar.start) ? Item(radar: radar, line: nil) : nil
             }
-            let road = roadLine(radar.id).flatMap { $0.count >= 2 ? $0 : nil }
-            let line = road ?? [radar.start, end]
-            guard inBox(radar.start) || inBox(end) || crosses([radar.start, end]) || (road.map(crosses) ?? false) else {
+            guard let road = roadLine(radar.id).flatMap({ $0.count >= 2 ? $0 : nil }) else {
+                return inBox(radar.start) ? Item(radar: radar, line: nil) : nil
+            }
+            guard inBox(radar.start) || inBox(end) || crosses(road) else {
                 return nil
             }
-            return Item(radar: radar, line: line)
+            return Item(radar: radar, line: road)
         }
     }
 }

@@ -26,10 +26,10 @@ final class MapRulesTests: XCTestCase {
         )
     }
 
-    private func stretch(_ id: String, from: Coordinate, to: Coordinate) -> Radar {
+    private func stretch(_ id: String, from: Coordinate, to: Coordinate, role: Role = .mobileCorridor, source: String = "dgt_invive") -> Radar {
         Radar(
-            id: id, kind: .stretch, role: .mobileCorridor, start: from, end: to,
-            chordMetres: Geo.distance(from, to), name: id, source: "dgt_invive", attribution: ""
+            id: id, kind: .stretch, role: role, start: from, end: to,
+            chordMetres: Geo.distance(from, to), name: id, source: source, attribution: ""
         )
     }
 
@@ -49,8 +49,8 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(ids([report]), ["note"], "an unconfirmed report is drawn in grey")
     }
 
-    /// A 12 km corridor centred on the map: both ends 6 km away, outside the 5 km box, yet the line crosses it. A
-    /// corridor 30 km away is not drawn.
+    /// A 12 km corridor with snapped road geometry centred on the map: both ends 6 km away, outside the 5 km box, yet
+    /// the road crosses it. A corridor 30 km away is not drawn.
     func testACorridorCrossingTheBoxIsDrawnWithBothEndsOutside() {
         let through = stretch(
             "through",
@@ -63,9 +63,101 @@ final class MapRulesTests: XCTestCase {
             from: Geo.destination(from: farCentre, bearingDegrees: 0, metres: 6000),
             to: Geo.destination(from: farCentre, bearingDegrees: 180, metres: 6000)
         )
-        XCTAssertEqual(ids([through, far]), ["through"])
-        let item = MapRules.nearby(store: RadarStore(radars: [through]), centre: leon, on: today).first
-        XCTAssertEqual(item?.line, [through.start, through.end!], "without a road the chord is drawn")
+        let throughRoad = [through.start, leon, through.end!]
+        let farRoad = [far.start, farCentre, far.end!]
+        let roadFor: (String) -> [Coordinate]? = { id in
+            switch id {
+            case "through": throughRoad
+            case "far": farRoad
+            default: nil
+            }
+        }
+        XCTAssertEqual(ids([through, far], roadLine: roadFor), ["through"])
+        let item = MapRules.nearby(store: RadarStore(radars: [through]), centre: leon, on: today, roadLine: roadFor).first
+        XCTAssertEqual(item?.line, throughRoad)
+    }
+
+    /// A stretch without road geometry in `roads.json` emits no 2-point straight crow-flies chord: when `start` is in
+    /// the box, only the marker is shown (`line == nil`); when `start` is outside, nothing is drawn.
+    func testAStretchWithoutRoadGeometryEmitsNoStraightChord() throws {
+        let unmatched = stretch(
+            "n332",
+            from: leon,
+            to: Geo.destination(from: leon, bearingDegrees: 180, metres: 25_000)
+        )
+        let items = MapRules.nearby(store: RadarStore(radars: [unmatched]), centre: leon, on: today) { _ in nil }
+        let item = try XCTUnwrap(items.first, "marker at start inside box is still shown")
+        XCTAssertNil(item.line, "must never draw a 2-point straight crow-flies chord")
+        XCTAssertNil(item.lineStyle)
+        XCTAssertEqual(item.markerCoordinate, unmatched.start)
+
+        let outside = stretch(
+            "outside",
+            from: Geo.destination(from: leon, bearingDegrees: 0, metres: 8_000),
+            to: Geo.destination(from: leon, bearingDegrees: 180, metres: 8_000)
+        )
+        XCTAssertEqual(ids([outside]), [], "an unmatched stretch whose start is outside the box emits no chord")
+    }
+
+    /// A `mobileCorridor` with road geometry places its marker at the polyline midpoint and uses translucent dashed
+    /// corridor styling distinct from solid `averageSpeedSection` styling and short-dashed announced streets.
+    func testCorridorMidpointMarkerAndDistinctLineStyles() throws {
+        let start = Geo.destination(from: leon, bearingDegrees: 270, metres: 4_000)
+        let end = Geo.destination(from: leon, bearingDegrees: 90, metres: 4_000)
+        let road = [start, leon, end]
+
+        let corridor = stretch("corridor", from: start, to: end, role: .mobileCorridor, source: "dgt_invive")
+        let section = stretch("section", from: start, to: end, role: .averageSpeedSection, source: "dgt")
+        let items = MapRules.nearby(store: RadarStore(radars: [corridor, section]), centre: leon, on: today) { _ in road }
+
+        let corridorItem = try XCTUnwrap(items.first { $0.id == "corridor" })
+        let sectionItem = try XCTUnwrap(items.first { $0.id == "section" })
+
+        XCTAssertEqual(Geo.distance(corridorItem.markerCoordinate, leon), 0, accuracy: 5, "corridor marker sits at midpoint")
+        XCTAssertGreaterThan(Geo.distance(corridorItem.markerCoordinate, start), 3_500)
+        XCTAssertEqual(sectionItem.markerCoordinate, start, "average-speed section marker stays at start")
+
+        XCTAssertEqual(corridorItem.lineStyle, .mobileCorridor)
+        XCTAssertEqual(sectionItem.lineStyle, .averageSpeedSection)
+        XCTAssertNotEqual(corridorItem.lineStyle, sectionItem.lineStyle)
+        XCTAssertEqual(corridorItem.lineStyle?.lineWidth, 2.5)
+        XCTAssertEqual(corridorItem.lineStyle?.opacity, 0.45)
+        XCTAssertEqual(corridorItem.lineStyle?.dash, [8, 6])
+        XCTAssertEqual(sectionItem.lineStyle?.lineWidth, 3.5)
+        XCTAssertEqual(sectionItem.lineStyle?.opacity, 0.85)
+        XCTAssertEqual(sectionItem.lineStyle?.dash, [])
+        XCTAssertEqual(sectionItem.lineStyle?.haloLineWidth, 5.5)
+        XCTAssertEqual(sectionItem.lineStyle?.haloOpacity, 0.67)
+        XCTAssertNotNil(sectionItem.lineStyle?.haloStrokeStyle)
+        XCTAssertEqual(sectionItem.endCapCoordinate, end, "average-speed section places end-cap dot at final road coordinate")
+
+        XCTAssertNil(corridorItem.lineStyle?.haloLineWidth)
+        XCTAssertNil(corridorItem.lineStyle?.haloOpacity)
+        XCTAssertNil(corridorItem.lineStyle?.haloStrokeStyle)
+        XCTAssertNil(corridorItem.endCapCoordinate, "mobile corridor must not get an end-cap dot")
+
+        let streetItems = MapRules.nearby(
+            store: RadarStore(radars: [streetPoint("s1", metres: 0), streetPoint("s2", metres: 400)]),
+            centre: leon,
+            on: today
+        )
+        let streetItem = try XCTUnwrap(streetItems.first)
+        XCTAssertEqual(streetItem.lineStyle, .street)
+        XCTAssertEqual(streetItem.lineStyle?.lineWidth, 2.5)
+        XCTAssertEqual(streetItem.lineStyle?.opacity, 0.45)
+        XCTAssertEqual(streetItem.lineStyle?.dash, [4, 4])
+        XCTAssertNil(streetItem.lineStyle?.haloLineWidth)
+        XCTAssertNil(streetItem.lineStyle?.haloStrokeStyle)
+        XCTAssertNil(streetItem.endCapCoordinate, "announced street must not get an end-cap dot")
+
+        let unmatchedSection = MapRules.nearby(
+            store: RadarStore(radars: [stretch("section-no-road", from: leon, to: end, role: .averageSpeedSection, source: "dgt")]),
+            centre: leon,
+            on: today
+        ) { _ in nil }
+        let unmatchedSectionItem = try XCTUnwrap(unmatchedSection.first)
+        XCTAssertNil(unmatchedSectionItem.line)
+        XCTAssertNil(unmatchedSectionItem.endCapCoordinate, "average-speed section without road geometry has no end-cap dot")
     }
 
     /// A stretch with a road line draws the road, not the chord; a bowed road that comes into the box while the

@@ -26,6 +26,8 @@
     <string name="map_driving">En viaje: vigilando los radares publicados.</string>
     <string name="map_none_nearby">Sin radares en %1$d km</string>
     <string name="map_locating">Buscando ubicación…</string>
+    <string name="map_last_known">Última ubicación conocida</string>
+    <string name="map_no_signal">Sin señal GPS aún — comprueba la precisión de ubicación o sal al exterior</string>
     <string name="map_loading">Cargando radares…</string>
     <string name="map_no_permission">Sin permiso de ubicación</string>
     <string name="map_no_permission_body">Sin él no hay avisos ni se ve dónde estás. Se concede en los ajustes de la app.</string>
@@ -77,4 +79,14 @@
         <item quantity="one">%1$d radar</item>
         <item quantity="other">%1$d radares</item>
     </plurals>
+    <!-- Announced radars: the ones that warn today, then the ones whose days are over or the last day of any. -->
+    <plurals name="sources_active">
+        <item quantity="one">%1$d activo hoy</item>
+        <item quantity="other">%1$d activos hoy</item>
+    </plurals>
+    <plurals name="sources_past">
+        <item quantity="one">%1$d histórico</item>
+        <item quantity="other">%1$d históricos</item>
+    </plurals>
+    <string name="sources_last_day">último hasta %1$s</string>
 </resources>
