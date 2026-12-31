@@ -411,6 +411,19 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(nearestStretch.metres, 50, accuracy: 5, "distance to stretch road polyline, not 6 km gate")
     }
 
+    /// The road index compares boxes: a road at the corner of the box is a candidate 6.4 km away with a 5 km radius.
+    func testNearestIdleLeavesOutARoadBeyondTheRadius() throws {
+        let corner = Geo.destination(from: Geo.destination(from: leon, bearingDegrees: 0, metres: 4_500), bearingDegrees: 90, metres: 4_500)
+        let away = stretch("corner", from: corner, to: Geo.destination(from: corner, bearingDegrees: 45, metres: 6_000))
+        let road = Polyline(vertices: [away.start, away.end!])!
+        let roads = RoadGeometry(shapes: [away.id: .line(road, gatesStart: [], gatesEnd: [])])
+        let store = RadarStore(radars: [away])
+        XCTAssertEqual(roads.lineCandidates(near: leon, within: 5_000), ["corner"], "the boxes do meet")
+        XCTAssertNil(MapRules.nearestIdle(store: store, roads: roads, near: leon, within: 5_000, on: today))
+        let wider = try XCTUnwrap(MapRules.nearestIdle(store: store, roads: roads, near: leon, within: 7_000, on: today))
+        XCTAssertEqual(wider.metres, 6_364, accuracy: 30)
+    }
+
     func testOnlyTheSameAnnouncementIsMerged() {
         let points = [
             streetPoint("base", metres: 0), streetPoint("name", metres: 100, name: "Calle Menor"),

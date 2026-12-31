@@ -94,6 +94,23 @@ public struct PassTracker: Sendable {
         ledger.upsert(entry)
     }
 
+    /// A radar that fired as `id` is part of an announced street now, whose passes go by `key`: its entry moves there, so
+    /// the street does not repeat the warning. `closed` ends an open pass on the way. A fire the driver never heard and
+    /// still had coming (held, paced, or for the opposite flow) is dropped instead: the street warns on its own.
+    /// Of several circles of one street, the open pass stays, else the newest.
+    public mutating func move(_ id: String, to key: String, closed: Bool, now: Date) {
+        armed.remove(id)
+        guard var entry = ledger.entry(for: id) else { return }
+        ledger.remove(id: id)
+        guard entry.held != true, entry.paced != true, entry.opposite != true, !entry.cooldownOver(now: now) else { return }
+        entry.id = key
+        if closed, entry.passedAt == nil { entry.passedAt = now }
+        if let known = ledger.entry(for: key), !known.cooldownOver(now: now) {
+            guard known.passedAt != nil, entry.passedAt == nil || entry.firedAt > known.firedAt else { return }
+        }
+        ledger.upsert(entry)
+    }
+
     /// True when the radar fired hidden on this pass.
     public func isHidden(_ id: String) -> Bool {
         ledger.entry(for: id)?.hidden == true

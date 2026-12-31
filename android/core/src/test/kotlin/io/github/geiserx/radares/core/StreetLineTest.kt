@@ -4,6 +4,7 @@ package io.github.geiserx.radares.core
 
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.engine.AlertEvent
+import io.github.geiserx.radares.core.engine.DrivePhase
 import io.github.geiserx.radares.core.engine.Level
 import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.core.engine.RoadApproach
@@ -102,6 +103,46 @@ class StreetLineTest {
     }
 
     @Test
+    fun addingStreetGeometryKeepsTheOriginalWarningAndCooldown() {
+        val point = feed(null).all.first()
+        val engine = engine(RadarStore(listOf(point)))
+        val fixes = straightFixes(point.start, 0.0, 20.0, 300.0, 0.0)
+        val warning = fixes.take(3).flatMap(engine::ingest).single()
+        assertEquals(AlertEvent.Kind.Warn(Level.FULL), warning.kind)
+        val original = engine.ledger.entries.single()
+        val street = feed()
+        assertTrue(engine.replace(street).isEmpty())
+        val migrated = engine.ledger.entries.single()
+        assertEquals("street:mayor", migrated.id)
+        assertEquals(original.firedAt, migrated.firedAt)
+        assertTrue(engine.ingest(makeFix(north, t0.plusSeconds(80))).isEmpty())
+
+        // The process can also die before the refreshed ledger reaches disk.
+        val resumed = AlertEngine(street, PassLedger(listOf(original)))
+        assertTrue(resumed.ingest(makeFix(north, t0.plusSeconds(80))).isEmpty())
+        val closed = original.copy(passedAt = t0.plusSeconds(15))
+        val cooling = AlertEngine(RadarStore(listOf(point)), PassLedger(listOf(closed)))
+        assertTrue(cooling.replace(street).isEmpty())
+        assertTrue(cooling.ingest(makeFix(north, t0.plusSeconds(80))).isEmpty())
+        assertEquals(closed.passedAt, cooling.ledger.entry("street:mayor")?.passedAt)
+    }
+
+    @Test
+    fun mergingTwoWarnedPointsKeepsBothTagsAndDoesNotUpgradeAnAlreadySpokenStreet() {
+        val ledger = PassLedger(listOf(
+            PassLedger.Entry("a", t0),
+            PassLedger.Entry("b", t0.plusSeconds(1), Level.VISUAL, paced = true),
+        ))
+        val engine = AlertEngine(feed(null), ledger)
+        assertTrue(engine.replace(feed()).isEmpty())
+        assertEquals(Level.FULL, engine.ledger.entries.single().level)
+        assertTrue(engine.ingest(makeFix(north, t0.plusSeconds(60))).isEmpty())
+        val cleanup = engine.replace(RadarStore(emptyList())).single()
+        assertEquals(AlertEvent.Kind.Passed, cleanup.kind)
+        assertEquals(listOf("a", "b"), cleanup.notificationIds)
+    }
+
+    @Test
     fun eachCarriagewayWorksInBothDirections() {
         for (point in listOf(north, west)) for (heading in listOf(0.0, 180.0)) {
             assertEquals(AlertEvent.Kind.Warn(Level.FULL), engine().ingest(makeFix(point, t0, course = heading)).single().kind)
@@ -164,8 +205,27 @@ class StreetLineTest {
         assertTrue(engine().ingest(makeFix(north, midnight)).isEmpty())
         val engine = engine()
         assertEquals(1, engine.ingest(makeFix(north, midnight.minusSeconds(1))).size)
-        assertEquals(AlertEvent.Kind.Passed, engine.ingest(makeFix(north, midnight)).single().kind)
+        val cleanup = engine.ingest(makeFix(north, midnight)).single()
+        assertEquals(AlertEvent.Kind.Passed, cleanup.kind)
+        assertNull(cleanup.phrase)
+        assertEquals(DrivePhase.WATCHING, cleanup.content.phase)
+        assertEquals(midnight, engine.ledger.entries.single().passedAt)
         assertNull(engine.snapshot.next)
+        assertTrue(engine.ingest(makeFix(north, midnight.plusSeconds(1))).isEmpty())
+    }
+
+    @Test
+    fun theNextDaysSiblingKeepsTheSamePassOpenAcrossMadridMidnight() {
+        val midnight = madridDate(2026, 10, 8, 0)
+        val (today, other) = feed().all
+        val tomorrow = other.copy(validFrom = midnight, validTo = midnight)
+        val store = RadarStore(listOf(today, tomorrow))
+        val engine = engine(store)
+        assertEquals(today, engine.ingest(makeFix(north, midnight.minusSeconds(1))).single().radar)
+        assertEquals(tomorrow, store.candidates(north, 50.0, midnight).single())
+        assertTrue(engine.ingest(makeFix(north, midnight)).isEmpty())
+        assertEquals(tomorrow, engine.snapshot.next)
+        assertNull(engine.ledger.entries.single().passedAt)
     }
 
     @Test

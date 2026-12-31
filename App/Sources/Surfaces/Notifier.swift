@@ -92,7 +92,7 @@ public final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         return content
     }
 
-    /// Posts `phrase` as `<radarId>#<passSeq>`. Nil on success. With `voiceFailed` it is the same warning again under
+    /// Posts `phrase` as `<passId>#<passSeq>`. Nil on success. With `voiceFailed` it is the same warning again under
     /// the same id, with the default sound instead of the tick, because the voice did not come; it removes nothing. A sounded post removes the previous radar's
     /// delivered notification first; a silent one removes nothing (`removedBeforePosting`).
     /// Never silent for a radar ahead: the 150 ms tick when the voice is on (speech can fail on a cold background
@@ -130,7 +130,7 @@ public final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// The identifiers `removeRadarNotifications(except:radarID:)` removes from `delivered` (identifier, thread):
-    /// radar-thread ones other than `keep`, and with `radarID` only that radar's (`<radarID>#<passSeq>`).
+    /// radar-thread ones other than `keep`, and with `radarID` only that radar's (`<radarID>#<passSeq>`, a `Radar.passId`).
     nonisolated static func radarNotificationsToRemove(
         delivered: [(id: String, thread: String)], except keep: String? = nil, radarID: String? = nil
     ) -> [String] {

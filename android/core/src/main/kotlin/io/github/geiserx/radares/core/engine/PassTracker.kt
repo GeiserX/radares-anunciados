@@ -6,6 +6,7 @@
 package io.github.geiserx.radares.core.engine
 
 import io.github.geiserx.radares.core.Thresholds
+import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.secondsSince
 import java.time.Instant
 
@@ -21,6 +22,21 @@ class PassTracker(ledger: PassLedger) {
     var ledger: PassLedger = ledger
         private set
     private val armed = mutableSetOf<String>()
+
+    /// A refreshed feed can give several previously independent points the same street key.
+    /// Keep open warnings ahead of cooldowns and never downgrade a spoken warning to a paced one.
+    internal fun reconcileStreetKeys(store: RadarStore) {
+        val grouped = ledger.entries.groupBy { store.radar(it.id)?.passId ?: it.id }
+        ledger = ledger.copy(entries = grouped.map { (id, entries) ->
+            if (entries.size == 1) return@map entries.single().copy(id = id)
+            val open = entries.filter { it.passedAt == null && !it.hidden }
+            val keep = open.filter { it.level == Level.FULL }.maxByOrNull { it.firedAt }
+                ?: open.maxByOrNull { it.firedAt } ?: entries.maxBy { it.firedAt }
+            keep.copy(id = id, notificationIds = open.flatMap { it.notificationIds }.distinct())
+        })
+    }
+
+    internal fun notificationIds(id: String) = ledger.entry(id)?.notificationIds ?: listOf(id)
 
     fun state(id: String, now: Instant): State {
         val entry = ledger.entry(id)

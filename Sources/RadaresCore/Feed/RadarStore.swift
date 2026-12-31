@@ -17,8 +17,8 @@ public final class RadarStore: Sendable {
     /// even when its legacy circle centres are far away.
     private let streetBoxes: [StreetBox]
     private let byId: [String: Int]
-    /// Canonical first radar index per `street` ID (preferring one carrying `streetLines`).
-    private let byStreet: [String: Int]
+    /// The radars with `streetLines` of each announced street, in feed order, per `Radar.passId`.
+    private let byStreet: [String: [Int]]
 
     private struct Box: Sendable {
         var minLat: Double, maxLat: Double, minLon: Double, maxLon: Double
@@ -38,20 +38,12 @@ public final class RadarStore: Sendable {
         }
         var streetChunks: [StreetBox] = []
         var index: [String: Int] = [:]
-        var streetIndex: [String: Int] = [:]
+        var streetIndex: [String: [Int]] = [:]
         index.reserveCapacity(radars.count)
         for (i, r) in radars.enumerated() {
             if index[r.id] == nil { index[r.id] = i }
-            if let street = r.street {
-                if let existing = streetIndex[street] {
-                    if radars[existing].streetLines.isEmpty && !r.streetLines.isEmpty {
-                        streetIndex[street] = i
-                    }
-                } else {
-                    streetIndex[street] = i
-                }
-            }
             if !r.streetLines.isEmpty {
+                streetIndex[r.passId, default: []].append(i)
                 for line in r.streetLines {
                     for box in line.chunkBoxes(maxMetres: Thresholds.roadChunkM) {
                         streetChunks.append(StreetBox(box: box, index: i))
@@ -132,11 +124,19 @@ public final class RadarStore: Sendable {
         byId[id].map { all[$0] }
     }
 
-    public func streetRadar(for street: String) -> Radar? {
-        byStreet[street].map { all[$0] }
+    /// The radar that stands for an announced street with road polylines on the Europe/Madrid calendar day of `day`: its
+    /// first alertable circle, else the first one (an expired street still has a pass to close).
+    public func streetRadar(for street: String, on day: Date) -> Radar? {
+        streetRadar(passId: "street:\(street)", on: day)
     }
 
-    public func radar(forPassKey key: String) -> Radar? {
-        radar(id: key) ?? streetRadar(for: key)
+    /// The radar behind a pass key (`Radar.passId`).
+    public func radar(forPassKey key: String, on day: Date) -> Radar? {
+        streetRadar(passId: key, on: day) ?? radar(id: key)
+    }
+
+    private func streetRadar(passId: String, on day: Date) -> Radar? {
+        guard let siblings = byStreet[passId], let first = siblings.first else { return nil }
+        return all[siblings.first { all[$0].isAlertable(on: day) } ?? first]
     }
 }

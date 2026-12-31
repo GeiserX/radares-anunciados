@@ -194,7 +194,11 @@ class DriveController(
      */
     fun replaceStore(store: RadarStore, roads: RoadGeometry? = null) {
         val engine = engine ?: return
-        dispatch(engine.replace(store, roads), engine, null)
+        val before = engine.ledger
+        val changes = engine.replace(store, roads)
+        dispatch(changes, engine, null)
+        // A point can become a street without firing or closing a warning.
+        if (changes.isEmpty() && engine.ledger != before) ledgerSaver(engine.ledger)
     }
 
     fun onFix(fix: Fix) {

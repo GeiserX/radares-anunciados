@@ -39,6 +39,9 @@ public final class AlertEngine {
     /// under Thresholds.roadOffFixes, an unmatched fix is a GPS excursion, not a car on another road, so the
     /// straight-line rule does not speak for it (a 30 m jump toward a hairpin's other leg).
     private var sinceRoadMatch: [String: Int] = [:]
+    /// The ledger came from another process, whose feed may not have had the street polylines of this one: its keys are
+    /// checked on the first fix (`moveToStreets`).
+    private var ledgerChecked = false
     private var lastSpokenAt: Date?
     private var lastPassed: (radar: Radar, at: Date)?
     private var current: DriveSnapshot
@@ -99,7 +102,8 @@ public final class AlertEngine {
     /// A fresh feed or sidecar mid-drive: the radars change, what already fired, the stretch the car is inside and the
     /// approach histories stay, so nothing is said twice. A fired radar the new feed no longer has is
     /// closed here, because no later fix can see it pass: its `.passed` event is returned, with no sentence and no
-    /// "Radar superado" card, so the surfaces take its notification down.
+    /// "Radar superado" card, so the surfaces take its notification down. So is one the new feed made part of an
+    /// announced street (`moveToStreets`).
     public func replace(store: RadarStore, roads: RoadGeometry?) -> [AlertEvent] {
         let old = self.store
         self.store = store
@@ -107,14 +111,34 @@ public final class AlertEngine {
         // A match remembers which polyline it was on; a new sidecar may order them differently.
         roadHistories = [:]
         let t = recentFixes.last?.timestamp ?? now()
-        var events: [AlertEvent] = []
-        for id in passes.firedIds where store.radar(forPassKey: id) == nil && stretches.inside?.radar.id != id {
+        var events = moveToStreets(from: recentFixes.last, now: t)
+        for id in passes.firedIds where store.radar(forPassKey: id, on: t) == nil && stretches.inside?.radar.id != id {
             passes.markPassed(id, now: t)
             passing.removeValue(forKey: id)
             streetOffRuns.removeValue(forKey: id)
             // A hidden fire posted nothing, as in a pass.
-            guard !passes.isHidden(id), let radar = old.radar(forPassKey: id) else { continue }
+            guard !passes.isHidden(id), let radar = old.radar(forPassKey: id, on: t) else { continue }
             events.append(AlertEvent(kind: .passed, radar: radar, content: .watching(at: t, locale: locale)))
+        }
+        return events
+    }
+
+    /// Radars warned about one by one that are circles of an announced street now, because the feed has its polylines:
+    /// their passes move to the street, so it does not warn again. Each open one is closed with a silent `.passed` under
+    /// its own id, which is the one its notification was posted with. The street's pass stays open only with the car on
+    /// the street: from a road that only leads there it would count as left, with a false "Radar superado".
+    private func moveToStreets(from fix: Fix?, now t: Date) -> [AlertEvent] {
+        ledgerChecked = true
+        var events: [AlertEvent] = []
+        for entry in passes.ledger.entries {
+            guard let radar = store.radar(id: entry.id), radar.passId != entry.id else { continue }
+            let onStreet = fix.map {
+                RoadApproach.minLateral(radar.streetLines, at: $0.coordinate) <= RoadApproach.lateralLimit(accuracy: $0.horizontalAccuracy)
+            } ?? false
+            passes.move(entry.id, to: radar.passId, closed: !onStreet, now: t)
+            passing.removeValue(forKey: entry.id)
+            guard entry.passedAt == nil, entry.hidden != true else { continue }
+            events.append(AlertEvent(kind: .passed, radar: radar.with(streetLines: []), content: .watching(at: t, locale: locale)))
         }
         return events
     }
@@ -123,7 +147,7 @@ public final class AlertEngine {
 
     public func ingest(_ fix: Fix) -> [AlertEvent] {
         let t = fix.timestamp
-        var events: [AlertEvent] = []
+        var events = ledgerChecked ? [] : moveToStreets(from: fix, now: t)
 
         let window = Self.courseWindow(interval: previousFix.map { t.timeIntervalSince($0.timestamp) })
         recentFixes.removeAll { t.timeIntervalSince($0.timestamp) > window }
@@ -149,7 +173,7 @@ public final class AlertEngine {
 
         // The 2 km half of the cooldown: how far the car has been from every fired radar.
         for entry in passes.ledger.entries where entry.farthestMetres < Thresholds.cooldownM {
-            if let radar = store.radar(forPassKey: entry.id) {
+            if let radar = store.radar(forPassKey: entry.id, on: t) {
                 let d = !radar.streetLines.isEmpty
                     ? RadarStore.distance(from: fix.coordinate, to: radar)
                     : RadarStore.gateDistance(from: fix.coordinate, to: radar)
@@ -196,9 +220,9 @@ public final class AlertEngine {
         var roadMatches: [String: RoadMatch] = [:]
         for radar in candidates where !radar.isLine {
             if !radar.streetLines.isEmpty {
-                let key = Self.passKey(for: radar)
+                let key = radar.passId
                 guard seenStreetKeys.insert(key).inserted else { continue }
-                let canonical = radar.street.flatMap { store.streetRadar(for: $0) } ?? radar
+                let canonical = store.radar(forPassKey: key, on: t) ?? radar
                 guard let course else { continue }
                 if let match = RoadApproach.match(
                     canonical.streetLines,
@@ -208,6 +232,8 @@ public final class AlertEngine {
                     forward: true,
                     backward: true
                 ) {
+                    // The car is on the announced street already: no radar at a known distance ahead, only the
+                    // distance to the road, which orders the fires and is never spoken.
                     let approach = Approach(
                         ahead: true,
                         closing: true,
@@ -316,7 +342,7 @@ public final class AlertEngine {
         var second: Double? = nil
         var fired: [(Radar, Approach, Level, Fire)] = []
         for (radar, approach, kind) in fires {
-            let key = Self.passKey(for: radar)
+            let key = radar.passId
             let isStreetLine = !radar.streetLines.isEmpty
             var level = kind == .held || kind == .hidden ? .visual : (approach.level ?? .visual)
             var paced = false, namedInTheSentence = false
@@ -328,7 +354,8 @@ public final class AlertEngine {
                     paced = true
                 } else if spoken != nil {
                     level = .visual
-                    if second == nil {
+                    // "y otro a 600" names a distance ahead, which a street has not: it waits for its own sentence.
+                    if second == nil && !isStreetLine {
                         second = approach.distanceMetres
                         namedInTheSentence = true
                     } else {
@@ -361,7 +388,7 @@ public final class AlertEngine {
         }
         if spoken != nil { lastSpokenAt = t }
         for (radar, approach, level, kind) in fired {
-            let key = Self.passKey(for: radar)
+            let key = radar.passId
             let opposite = !approach.directionMatch
             var content = radarContent(radar, phase: .alert, distance: approach.distanceMetres, median: median, opposite: opposite, at: t)
             content.held = kind == .held
@@ -376,12 +403,19 @@ public final class AlertEngine {
         // While the fix matches the radar's road, only the along-road position decides: passed within passedBelowM of
         // the radar's end of the approach, never by a rising straight-line distance (a hairpin rises and falls).
         // For announced streets with `streetLines`, clear after Thresholds.passedFixes consecutive fixes outside the
-        // lateral match tolerance of all street parts.
+        // lateral match tolerance of all street parts. An announcement that ends with the car still on its street (Madrid
+        // midnight) closes with no card: nobody drove past a radar.
         // A hidden fire passes silently.
-        let firedThisFix = Set(fired.map { Self.passKey(for: $0.0) })
+        let firedThisFix = Set(fired.map { $0.0.passId })
         for id in passes.firedIds {
-            guard let radar = store.radar(forPassKey: id), !radar.isLine else { continue }
+            guard let radar = store.radar(forPassKey: id, on: t), !radar.isLine else { continue }
             if !radar.streetLines.isEmpty {
+                guard radar.isAlertable(on: t) else {
+                    passes.markPassed(id, now: t)
+                    streetOffRuns.removeValue(forKey: id)
+                    events.append(AlertEvent(kind: .passed, radar: radar, content: .watching(at: t, locale: locale)))
+                    continue
+                }
                 if firedThisFix.contains(id) {
                     streetOffRuns[id] = 0
                     continue
@@ -561,11 +595,6 @@ public final class AlertEngine {
     /// stretch the car is inside, the nearest candidate as "cerca", nothing.
     /// The card's distance to a point: along its road while this fix matches one of its approaches (the figure the
     /// voice used), else the straight line, as without a sidecar.
-    private static func passKey(for radar: Radar) -> String {
-        if !radar.streetLines.isEmpty, let street = radar.street { return street }
-        return radar.id
-    }
-
     private func cardDistance(to radar: Radar, from fix: Fix, roadMatches: [String: RoadMatch]) -> Double {
         if !radar.streetLines.isEmpty {
             return RoadApproach.minLateral(radar.streetLines, at: fix.coordinate)
@@ -584,13 +613,13 @@ public final class AlertEngine {
         // A hidden fire changes nothing on the card.
         let visualIds = Set(passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .visual && $0.hidden != true }.map(\.id))
         s.visualRows = visualIds.compactMap { id in
-            guard let radar = store.radar(forPassKey: id) else { return nil }
+            guard let radar = store.radar(forPassKey: id, on: t) else { return nil }
             let d = radar.isLine ? RadarStore.gateDistance(from: fix.coordinate, to: radar) : cardDistance(to: radar, from: fix, roadMatches: roadMatches)
             return DriveSnapshot.VisualRow(radar: radar, distanceMetres: d, opposite: passing[id]?.opposite ?? false)
         }.sorted { $0.distanceMetres < $1.distanceMetres }
 
         // Points only: a line's entry stays "fired" until its exit, and the stretch card below shows it.
-        let fullFired = passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .full }.compactMap { store.radar(forPassKey: $0.id) }.filter { !$0.isLine }
+        let fullFired = passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .full }.compactMap { store.radar(forPassKey: $0.id, on: t) }.filter { !$0.isLine }
         if let radar = fullFired.min(by: { cardDistance(to: $0, from: fix, roadMatches: roadMatches) < cardDistance(to: $1, from: fix, roadMatches: roadMatches) }) {
             let d = cardDistance(to: radar, from: fix, roadMatches: roadMatches)
             s.next = radar
@@ -603,7 +632,7 @@ public final class AlertEngine {
             s.content = radarContent(passed.radar, phase: .passed, distance: nil, median: median, opposite: false, at: t)
             return s
         }
-        let armed = candidates.filter { !$0.isLine && passes.state(of: Self.passKey(for: $0), now: t) == .armed }
+        let armed = candidates.filter { !$0.isLine && passes.state(of: $0.passId, now: t) == .armed }
         // The card keeps the radar it already shows while that one stays armed: with several radars ahead at once
         // (a city), the nearest one flips every few fixes and the card would flicker.
         if let radar = armed.first(where: { $0.id == current.next?.id }) ?? armed.first {

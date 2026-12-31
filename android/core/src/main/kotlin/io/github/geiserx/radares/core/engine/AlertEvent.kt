@@ -85,6 +85,8 @@ data class AlertEvent(
     val phrase: Phrase? = null,
     /// The card after this event.
     val content: DriveContent,
+    /// A feed refresh can merge several posted notifications into a single street pass.
+    val notificationIds: List<String> = listOfNotNull(radar?.passId),
 ) {
     sealed class Kind {
         data class Warn(val level: Level) : Kind()

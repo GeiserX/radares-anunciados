@@ -42,6 +42,8 @@ data class PassLedger(
         val paced: Boolean = false,
         val held: Boolean = false,
         val hidden: Boolean = false,
+        /// The tags already posted for this pass keep their original keys when circles become one street.
+        val notificationIds: List<String> = listOf(id),
     ) {
         /// Both cooldown conditions hold: the minutes have gone by and the car has been far enough away.
         fun cooldownOver(now: Instant): Boolean =

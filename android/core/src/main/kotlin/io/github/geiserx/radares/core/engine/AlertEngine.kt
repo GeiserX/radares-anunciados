@@ -68,6 +68,8 @@ class AlertEngine(
     )
 
     init {
+        // The feed may have gained street geometry since the last ledger write.
+        passes.reconcileStreetKeys(store)
         // The stretch the previous process was inside, while its pass is still open (design 2.5, relaunch).
         val resumed = ledger.stretch?.let { state -> if (ledger.entry(state.radar.id)?.passedAt == null) state else null }
         stretches = StretchTracker(resumed)
@@ -105,6 +107,10 @@ class AlertEngine(
         if (store === this.store && roads === this.roads) return emptyList()
         val old = this.store
         this.store = store
+        if (store !== old) {
+            passes.reconcileStreetKeys(store)
+            passing.keys.retainAll(passes.firedIds.toSet())
+        }
         if (roads !== this.roads) {
             roadHistories.clear()
             offRoadRuns.clear()
@@ -120,7 +126,8 @@ class AlertEngine(
             streetMisses.remove(id)
             if (passes.isHidden(id)) continue
             val radar = old.passRadar(id, t) ?: continue
-            events.add(AlertEvent(kind = AlertEvent.Kind.Passed, radar = radar, content = DriveContent.watching(t, locale)))
+            events.add(AlertEvent(AlertEvent.Kind.Passed, radar, content = DriveContent.watching(t, locale),
+                notificationIds = passes.notificationIds(id)))
         }
         return events
     }
@@ -332,7 +339,8 @@ class AlertEngine(
             val opposite = !approach.directionMatch
             val content = radarContent(radar, DrivePhase.ALERT, approach.distanceMetres, median, opposite, t)
                 .copy(held = fire == Fire.HELD, hidden = fire == Fire.HIDDEN)
-            val draft = AlertEvent(kind = AlertEvent.Kind.Warn(level), radar = radar, distance = approach.distanceMetres, late = approach.late, crossTrackMetres = approach.crossTrackMetres, phrase = null, content = content)
+            val draft = AlertEvent(kind = AlertEvent.Kind.Warn(level), radar = radar, distance = approach.distanceMetres, late = approach.late, crossTrackMetres = approach.crossTrackMetres, phrase = null, content = content,
+                notificationIds = passes.notificationIds(radar.passId))
             val isSpoken = level == Level.FULL && spoken?.first?.passId == radar.passId
             events.add(draft.copy(phrase = if (isSpoken) Phrasing.make(draft, locale, second) else null))
         }
@@ -344,15 +352,21 @@ class AlertEngine(
             if (radar.isLine || fired.any { it.first.radar.passId == id }) continue
             val distance = RadarStore.distance(fix.coordinate, radar)
             if (radar.hasStreetLines) {
-                val away = distance > RoadApproach.lateralLimit(fix.horizontalAccuracy)
-                val misses = if (away) (streetMisses[id] ?: 0) + 1 else 0
-                streetMisses[id] = misses
-                if (radar.isAlertable(t) && misses < Thresholds.passedFixes) continue
+                val active = radar.isAlertable(t)
+                if (active) {
+                    val away = distance > RoadApproach.lateralLimit(fix.horizontalAccuracy)
+                    val misses = if (away) (streetMisses[id] ?: 0) + 1 else 0
+                    streetMisses[id] = misses
+                    if (misses < Thresholds.passedFixes) continue
+                }
                 streetMisses.remove(id)
                 passes.markPassed(id, t)
-                if (radar.isAlertable(t)) lastPassed = radar to t
-                val content = radarContent(radar, DrivePhase.PASSED, distance, median, false, t)
-                events.add(AlertEvent(AlertEvent.Kind.Passed, radar, distance, content = content))
+                if (passes.isHidden(id)) continue
+                if (active) lastPassed = radar to t
+                val content = if (active) radarContent(radar, DrivePhase.PASSED, distance, median, false, t)
+                    else DriveContent.watching(t, locale)
+                events.add(AlertEvent(AlertEvent.Kind.Passed, radar, distance, content = content,
+                    notificationIds = passes.notificationIds(id)))
                 continue
             }
             var watch = passing[id]

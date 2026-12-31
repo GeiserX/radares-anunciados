@@ -196,6 +196,13 @@ public struct Radar: Sendable, Codable, Identifiable, Hashable {
         }
     }
 
+    /// The key of a pass and of its notification: an announced street with road polylines is one thing to warn about,
+    /// whichever of its circles stands for it; anything else is itself. The same key on Android.
+    public var passId: String {
+        if !streetLines.isEmpty, let street { return "street:\(street)" }
+        return id
+    }
+
     /// True for lines (stretches); the two gates are `start` and `end`.
     public var isLine: Bool { end != nil }
 

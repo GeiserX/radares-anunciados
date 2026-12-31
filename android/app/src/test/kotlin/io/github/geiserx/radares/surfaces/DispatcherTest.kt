@@ -14,7 +14,15 @@ import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.engine.AlertEvent
 import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.PassLedger
+import io.github.geiserx.radares.core.engine.PassLedgerFile
 import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.geo.Geo
+import io.github.geiserx.radares.core.model.Coordinate
+import io.github.geiserx.radares.core.model.Fix
+import io.github.geiserx.radares.core.model.Kind
+import io.github.geiserx.radares.core.model.Radar
+import io.github.geiserx.radares.core.model.Role
+import io.github.geiserx.radares.core.roads.Polyline
 import io.github.geiserx.radares.drive.DriveController
 import io.github.geiserx.radares.drive.Wake
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -23,6 +31,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.time.Instant
 import java.util.Locale
 
@@ -127,6 +137,37 @@ class DispatcherTest {
         AlertDispatcher(FakeSpeaker(), poster, RecordingEvents(), { 1 }, Locale.forLanguageTag("es-ES"))
             .handle(AlertEvent(AlertEvent.Kind.DriveEnded, content = content), null)
         assertEquals(1, poster.clears)
+    }
+
+    @Test
+    fun theOriginalNotificationIsRemovedAfterThePointBecomesAStreet(@TempDir dir: File) {
+        val now = Instant.parse("2026-10-07T10:00:00Z")
+        val start = Coordinate(41.0, -1.0)
+        val point = Radar("point", Kind.MOBILE_ANNOUNCED, Role.POINT, start, name = "Mayor",
+            validFrom = now.minusSeconds(86400), source = "test", attribution = "test")
+        val street = point.copy(street = "mayor", streetLines = listOf(Polyline(listOf(start, Geo.destination(start, 0.0, 1000.0)))))
+        val poster = FakePoster()
+        val dispatcher = AlertDispatcher(FakeSpeaker(), poster, RecordingEvents(), { 1 })
+        val file = PassLedgerFile(File(dir, "passes.json"))
+        fun controller(radar: Radar) = DriveController(
+            clock = { now },
+            engineFactory = { AlertEngine(RadarStore(listOf(radar)), file.load()) },
+            sink = dispatcher, events = RecordingEvents(), ledgerSaver = { assertTrue(file.save(it)) },
+            armFence = {}, stopService = {}, recentInVehicle = { true },
+        ).also { it.onWake(Wake.InVehicle) }
+        fun fix(second: Long, heading: Double, metres: Double) =
+            Fix(Geo.destination(start, heading, metres), now.plusSeconds(second), 20.0, 0.0, 5.0)
+        val drive = controller(point)
+        for (i in 0L..2L) drive.onFix(fix(i, 180.0, 300.0 - 20 * i))
+        assertEquals("point#1", poster.posted.single().tag)
+        drive.replaceStore(RadarStore(listOf(street)))
+        assertEquals("street:mayor", file.load().entries.single().id)
+        val resumed = controller(street.copy(id = "sibling"))
+        resumed.onFix(fix(20, 0.0, 100.0))
+        assertTrue(poster.removed.isEmpty())
+        for (i in 21L..23L) resumed.onFix(fix(i, 90.0, 100.0))
+        assertEquals(1, poster.posted.size)
+        assertEquals(listOf("point"), poster.removed)
     }
 
     /** The feed drops a radar already warned about: its notification goes at once and nothing is said. */

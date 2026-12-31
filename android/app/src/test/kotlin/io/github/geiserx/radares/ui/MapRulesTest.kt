@@ -16,6 +16,7 @@ import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
 import io.github.geiserx.radares.core.roads.Polyline
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.drive.LocationAccess
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.map
@@ -146,6 +147,17 @@ class MapRulesTest {
         assertTrue(RadarStore.distance(bend, stretch) > 200.0)
         val card = mapCard(LocationAccess.READY, null, bend, store, now, es, roads = Fixtures.roads) as MapCard.Nearest
         assertEquals(0, card.content.distanceMetres)
+    }
+
+    @Test
+    fun theIdleCardRejectsABendOutsideTheRadiusEvenWhenItsChordCrossesMe() {
+        val roads = RoadGeometry.decode("""{"version":1,"features":{"bend":{"line":"_yfyF~|qE_sN_sN~rN_sN"}}}""".toByteArray())
+        val stretch = radar("bend", 41.0, -1.08, Kind.STRETCH, Coordinate(41.0, -0.92))
+        val store = RadarStore(listOf(stretch))
+        assertEquals(stretch, store.candidates(me, Thresholds.mapRadiusM, now).single())
+        assertTrue(stretch.id in roads.lineCandidates(me, Thresholds.mapRadiusM))
+        assertTrue(RadarStore.distance(me, stretch, roads) > Thresholds.mapRadiusM)
+        assertEquals(MapCard.NoneNearby(false), mapCard(LocationAccess.READY, null, me, store, now, es, roads = roads))
     }
 
     @Test

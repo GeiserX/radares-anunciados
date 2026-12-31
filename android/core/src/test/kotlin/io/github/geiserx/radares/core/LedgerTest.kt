@@ -12,7 +12,13 @@ import io.github.geiserx.radares.core.engine.Level
 import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.core.engine.PassLedgerFile
 import io.github.geiserx.radares.core.engine.PassTracker
+import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.health.StretchExitReason
+import io.github.geiserx.radares.core.model.Kind
+import io.github.geiserx.radares.core.model.Role
+import io.github.geiserx.radares.core.roads.Polyline
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -176,6 +182,41 @@ class LedgerTest {
         val engine = AlertEngine(Fixtures.store, ledger, locale = Fixtures.es)
         assertNull(engine.snapshot.stretch)
         assertNull(engine.ledger.stretch)
+    }
+
+    @Test
+    fun aRestoredMidRoadJoinCountsOnlyThePathSinceJoiningInEitherDirection() {
+        val start = at(41.0, -1.0)
+        val bend = Geo.destination(start, 0.0, 2000.0)
+        val end = Geo.destination(bend, 90.0, 2000.0)
+        val line = Polyline(listOf(start, bend, end))
+        val section = makeRadar(kind = Kind.STRETCH, role = Role.AVERAGE_SPEED_SECTION, start = start, end = end)
+        val roads = RoadGeometry(mapOf(section.id to line), emptyMap(), 5)
+        val store = RadarStore(listOf(section))
+        for (forward in listOf(true, false)) {
+            fun position(progress: Double) = line.coordinate(if (forward) progress else line.length - progress)
+            val engine = AlertEngine(store, PassLedger(), roads)
+            for (i in 0L..2L) {
+                engine.ingest(makeFix(position(1460.0 + i * 20), t0.plusSeconds(i), 20.0, if (forward) 0.0 else 270.0))
+            }
+            val joined = engine.ledger.stretch ?: error("expected a mid-road join")
+            assertEquals(position(1500.0), joined.entryCoordinate)
+            val restored = AlertEngine(store, engine.ledger, roads)
+            restored.ingest(makeFix(position(2500.0), joined.enteredAt.plusSeconds(50), 20.0, if (forward) 90.0 else 180.0))
+            assertEquals(72.0, restored.snapshot.stretch!!.avgKmh!!, 0.01)
+        }
+    }
+
+    @Test
+    fun aRestoredApproachIncludesTheDistanceBeforeTheGate() {
+        val start = at(41.0, -1.0)
+        val end = Geo.destination(start, 0.0, 2000.0)
+        val section = makeRadar(kind = Kind.STRETCH, role = Role.AVERAGE_SPEED_SECTION, start = start, end = end)
+        val roads = RoadGeometry(mapOf(section.id to Polyline(listOf(start, end))), emptyMap(), 5)
+        val state = DriveSnapshot.StretchState(section, t0, start, entryCoordinate = Geo.destination(start, 180.0, 100.0))
+        val restored = AlertEngine(RadarStore(listOf(section)), PassLedger(stretch = state), roads)
+        restored.ingest(makeFix(Geo.destination(start, 0.0, 900.0), t0.plusSeconds(50), 20.0))
+        assertEquals(72.0, restored.snapshot.stretch!!.avgKmh!!, 0.01)
     }
 
     /// A relaunch inside an average-speed section estimates the path before the relaunch from the entry position.

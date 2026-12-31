@@ -126,8 +126,15 @@ class StretchTracker() {
             }
             if (pathUnknown) {
                 val entry = state.entryCoordinate
-                pathMetres = if (progress != null && entry != null) Geo.distance(entry, state.entryGate) + progress
-                    else entry?.let { Geo.distance(it, fix.coordinate) } ?: along
+                pathMetres = if (line != null && progress != null && entry != null) {
+                    // A mid-road join already covered part of the section. A pre-gate approach projects to zero.
+                    val at = line.project(entry).alongMetres
+                    val entryProgress = if (forward) at else line.length - at
+                    if (entryProgress > 0.0) max(0.0, progress - entryProgress)
+                    else Geo.distance(entry, state.entryGate) + progress
+                } else {
+                    entry?.let { Geo.distance(it, fix.coordinate) } ?: along
+                }
                 pathUnknown = false
             } else {
                 lastCoordinate?.let { pathMetres += Geo.distance(it, fix.coordinate) }

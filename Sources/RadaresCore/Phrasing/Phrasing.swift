@@ -25,14 +25,19 @@ public enum Phrasing {
 
         switch event.kind {
         case .warn:
+            // On an announced street the car is already where the radar may be: the distance is only how far the fix is
+            // from the road, so the street is named instead.
+            let onStreet = !radar.streetLines.isEmpty
             var spoken = en ? "\(title) \(distance) metres ahead" : "\(title) a \(distance) metros"
+            if onStreet { spoken = "\(title), \(radar.name)" }
             if let second {
                 spoken += en ? ", and another at \(roundedDistance(second))" : ", y otro a \(roundedDistance(second))"
             }
             if let direction { spoken += en ? ", towards \(direction)" : ", sentido \(direction)" }
             spoken += "."
             if let limit { spoken += en ? " Limit \(limit)." : " Límite \(limit)." }
-            return Phrase(spoken: spoken, title: "\(title) \(en ? "in" : "a") \(distance) m", body: body(radar, locale: locale))
+            let shown = onStreet ? "\(title) · \(radar.name)" : "\(title) \(en ? "in" : "a") \(distance) m"
+            return Phrase(spoken: spoken, title: shown, body: body(radar, locale: locale))
 
         case .stretchEntered:
             let length = lengthText(radar.lengthMetres ?? 0, locale: locale)

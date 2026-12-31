@@ -265,6 +265,8 @@ enum MapRules {
         }
         return candidates
             .map { Nearest(radar: $0, metres: idleDistance(from: point, to: $0) { roads?.line(for: $0) }) }
+            // The road index compares boxes, so a road near a corner of the box can be farther than `radius`.
+            .filter { $0.metres <= radius }
             .min { $0.metres < $1.metres }
     }
 

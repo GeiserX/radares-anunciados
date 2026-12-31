@@ -360,4 +360,252 @@ final class StreetLineTests: XCTestCase {
         let warns = events.filter { if case .warn(.full) = $0.kind { return true }; return false }
         XCTAssertEqual(warns.count, 1, "legacy feed without street/lines keeps existing point alert behavior")
     }
+
+    // MARK: - One street, one pass
+
+    private func isWarn(_ e: AlertEvent) -> Bool {
+        if case .warn = e.kind { return true }
+        return false
+    }
+
+    private func engine(_ store: RadarStore, ledger: PassLedger = PassLedger()) -> AlertEngine {
+        AlertEngine(store: store, ledger: ledger, now: { Self.validDay }, locale: Fixtures.es)
+    }
+
+    /// 600 m to the east from `origin`.
+    private func eastStreet() -> Polyline {
+        Polyline(vertices: [origin, Geo.destination(from: origin, bearingDegrees: 90, metres: 600)])!
+    }
+
+    /// The car is on the street already and 20 m is only the GPS offset from it: the sentence names the street.
+    func testAStreetAlertNamesTheStreetAndNoDistance() throws {
+        let line = eastStreet()
+        let store = try RadarStore.load(geojson: buildGeoJSON(features: [
+            announcedFeature(id: "n-0", at: origin, street: "murcia-mayor", lines: [Polyline.encode(line.vertices)])
+        ]))
+        let beside = Geo.destination(from: line.coordinate(atAlong: 300), bearingDegrees: 0, metres: 20)
+        let warn = try XCTUnwrap(engine(store).ingest(makeFix(beside, t: validDay, speed: 14, course: 90)).first)
+        XCTAssertEqual(warn.kind, .warn(.full))
+        XCTAssertEqual(try XCTUnwrap(warn.distance), 20, accuracy: 1)
+        XCTAssertEqual(warn.phrase?.spoken, "Radar móvil anunciado, Calle Mayor. Límite 50.")
+        XCTAssertEqual(warn.phrase?.title, "Radar móvil anunciado · Calle Mayor")
+        let en = Phrasing.make(warn, locale: Fixtures.en)
+        XCTAssertEqual(en.spoken, "Announced mobile speed camera, Calle Mayor. Limit 50.")
+        XCTAssertEqual(en.title, "Announced mobile speed camera · Calle Mayor")
+        XCTAssertEqual(Phrasing.make(warn, locale: Fixtures.es, alsoAt: 600).spoken, "Radar móvil anunciado, Calle Mayor, y otro a 600. Límite 50.", "a camera ahead keeps its distance")
+    }
+
+    /// Two streets on the same road: the second is never "y otro a 50"; it gets its own sentence 8 s later, once.
+    func testOverlappingStreetsAreSpokenOneByOne() throws {
+        let line = Polyline.encode(eastStreet().vertices)
+        let store = try RadarStore.load(geojson: buildGeoJSON(features: [
+            announcedFeature(id: "o1-0", at: origin, name: "Calle Uno", street: "murcia-uno", lines: [line]),
+            announcedFeature(id: "o2-0", at: origin, name: "Calle Dos", street: "murcia-dos", lines: [line])
+        ]))
+        let engine = engine(store)
+        var log: [(Int, AlertEvent)] = []
+        for i in 0...20 {
+            let at = Geo.destination(from: origin, bearingDegrees: 90, metres: Double(i) * 14)
+            log += engine.ingest(makeFix(at, t: validDay.addingTimeInterval(Double(i)), speed: 14, course: 90)).map { (i, $0) }
+        }
+        XCTAssertEqual(log.map(\.0), [0, 0, 8])
+        XCTAssertEqual(log.map(\.1.kind), [.warn(.full), .warn(.visual), .warn(.full)])
+        let spoken = log.compactMap { $0.1.phrase?.spoken }
+        XCTAssertEqual(spoken.count, 2)
+        XCTAssertFalse(spoken.contains { $0.contains("otro") || $0.contains("metros") }, "\(spoken)")
+        XCTAssertEqual(Set(log.map { $0.1.radar?.name }), ["Calle Uno", "Calle Dos"])
+        XCTAssertNotEqual(log.first?.1.radar?.name, log.last?.1.radar?.name)
+    }
+
+    /// The new feed drops the circle that stood for the street: the same pass goes on, under the same `passId`.
+    func testAReplacedCircleKeepsThePassAndItsId() throws {
+        let line = eastStreet()
+        let radars = try RadarStore.load(geojson: buildGeoJSON(features: [
+            announcedFeature(id: "r-0", at: origin, street: "murcia-mayor", lines: [Polyline.encode(line.vertices)]),
+            announcedFeature(id: "r-1", at: line.vertices[1], street: "murcia-mayor")
+        ])).all
+        let engine = engine(RadarStore(radars: radars))
+        let warn = try XCTUnwrap(engine.ingest(makeFix(origin, t: validDay, speed: 14, course: 90)).first)
+        XCTAssertEqual(warn.radar?.id, "r-0")
+        XCTAssertEqual(warn.radar?.passId, "street:murcia-mayor")
+        XCTAssertTrue(engine.replace(store: RadarStore(radars: [radars[1]]), roads: nil).isEmpty)
+        var events: [AlertEvent] = []
+        for i in 1...3 {
+            let away = Geo.destination(from: origin, bearingDegrees: 180, metres: Double(i) * 60)
+            events += engine.ingest(makeFix(away, t: validDay.addingTimeInterval(Double(i)), speed: 14, course: 180))
+        }
+        XCTAssertEqual(events.map(\.kind), [.passed])
+        XCTAssertEqual(events.first?.radar?.id, "r-1")
+        XCTAssertEqual(events.first?.radar?.passId, warn.radar?.passId, "what the surfaces post and remove by")
+    }
+
+    /// Midnight in Madrid with the car still on the street: the notification comes down and no card says "Radar superado".
+    func testAnAnnouncementThatEndsOnTheStreetClosesSilently() throws {
+        let line = eastStreet()
+        let store = try RadarStore.load(geojson: buildGeoJSON(features: [
+            announcedFeature(id: "m-0", at: origin, street: "murcia-mayor", lines: [Polyline.encode(line.vertices)])
+        ]))
+        let midnight = madridDate(2026, 12, 22, 0, 0)
+        let engine = AlertEngine(store: store, ledger: PassLedger(), now: { midnight }, locale: Fixtures.es)
+        XCTAssertEqual(engine.ingest(makeFix(line.coordinate(atAlong: 100), t: midnight.addingTimeInterval(-1), speed: 14, course: 90)).map(\.kind), [.warn(.full)])
+        let closed = engine.ingest(makeFix(line.coordinate(atAlong: 114), t: midnight, speed: 14, course: 90))
+        XCTAssertEqual(closed.map(\.kind), [.passed])
+        XCTAssertEqual(closed.first?.radar?.passId, "street:murcia-mayor")
+        XCTAssertEqual(closed.first?.content.phase, .watching)
+        XCTAssertNil(closed.first?.phrase)
+        XCTAssertEqual(engine.snapshot.content.phase, .watching, "nobody drove past it")
+        XCTAssertNil(engine.snapshot.next)
+        XCTAssertTrue(engine.ingest(makeFix(line.coordinate(atAlong: 128), t: midnight.addingTimeInterval(1), speed: 14, course: 90)).isEmpty)
+    }
+
+    /// The first circle of a street is over (yesterday's, or inactive) and another is valid today: that one stands for it.
+    func testTheStreetIsTheCircleThatCanWarnToday() throws {
+        let line = Polyline.encode(eastStreet().vertices)
+        for over in [
+            announcedFeature(id: "d-0", at: origin, validFrom: "2026-12-20", validTo: "2026-12-20", street: "murcia-mayor", lines: [line]),
+            announcedFeature(id: "d-0", at: origin, active: false, street: "murcia-mayor", lines: [line])
+        ] {
+            let store = try RadarStore.load(geojson: buildGeoJSON(features: [over, announcedFeature(id: "d-1", at: origin, street: "murcia-mayor")]))
+            XCTAssertEqual(store.streetRadar(for: "murcia-mayor", on: validDay)?.id, "d-1")
+            XCTAssertEqual(store.radar(forPassKey: "street:murcia-mayor", on: validDay)?.id, "d-1")
+            XCTAssertEqual(store.streetRadar(for: "murcia-mayor", on: madridDate(2026, 12, 25))?.id, "d-0", "none valid: the first")
+            XCTAssertNil(store.streetRadar(for: "murcia-otra", on: validDay))
+
+            let engine = engine(store)
+            let warns = engine.ingest(makeFix(origin, t: validDay, speed: 14, course: 90))
+            XCTAssertEqual(warns.map(\.kind), [.warn(.full)])
+            XCTAssertEqual(warns.first?.radar?.id, "d-1")
+            XCTAssertEqual(engine.snapshot.next?.id, "d-1")
+            let on = Geo.destination(from: origin, bearingDegrees: 90, metres: 14)
+            XCTAssertTrue(engine.ingest(makeFix(on, t: validDay.addingTimeInterval(1), speed: 14, course: 90)).isEmpty, "the pass stays open")
+        }
+    }
+
+    // MARK: - A warned radar becomes part of a street
+
+    /// The same circle 400 m along the street, before and after the feed has the street's polyline.
+    private func beforeAndAfterPolylines(circleAt metres: Double) throws -> (RadarStore, RadarStore) {
+        let line = eastStreet()
+        let at = line.coordinate(atAlong: metres)
+        return (
+            try RadarStore.load(geojson: buildGeoJSON(features: [announcedFeature(id: "g-0", at: at)])),
+            try RadarStore.load(geojson: buildGeoJSON(features: [
+                announcedFeature(id: "g-0", at: at, street: "murcia-mayor", lines: [Polyline.encode(line.vertices)])
+            ]))
+        )
+    }
+
+    func testAWarnedRadarThatGainsAStreetIsNotWarnedTwice() throws {
+        let (legacy, street) = try beforeAndAfterPolylines(circleAt: 550)
+        let engine = engine(legacy)
+        var t = validDay
+        var along = 0.0
+        func drive() -> [AlertEvent] {
+            along += 14
+            t = t.addingTimeInterval(1)
+            return engine.ingest(makeFix(Geo.destination(from: origin, bearingDegrees: 90, metres: along), t: t, speed: 14, course: 90))
+        }
+        var warns: [AlertEvent] = []
+        while warns.isEmpty, along < 500 { warns = drive().filter(isWarn) }
+        XCTAssertEqual(warns.first?.radar?.passId, "g-0")
+
+        let closed = engine.replace(store: street, roads: nil)
+        XCTAssertEqual(closed.map(\.kind), [.passed])
+        XCTAssertEqual(closed.first?.radar?.passId, "g-0", "the id its notification was posted with")
+        XCTAssertNil(closed.first?.phrase)
+        XCTAssertNotEqual(engine.snapshot.content.phase, .passed)
+        XCTAssertEqual(engine.ledger.entries.map(\.id), ["street:murcia-mayor"])
+        XCTAssertNil(engine.ledger.entries.first?.passedAt, "on the street: the pass goes on")
+
+        var later: [AlertEvent] = []
+        while along < 1200 { later += drive() }
+        XCTAssertEqual(later.map(\.kind), [.passed], "no second warning; one pass at the end of the street")
+        XCTAssertEqual(later.first?.radar?.passId, "street:murcia-mayor")
+    }
+
+    /// Warned from the road that leads to the street: the pass closes, so three fixes short of the street are no
+    /// "Radar superado", and the street does not repeat the warning.
+    func testAWarnedRadarThatGainsAStreetBeforeTheCarReachesItStaysQuiet() throws {
+        let (legacy, street) = try beforeAndAfterPolylines(circleAt: 0)
+        let engine = engine(legacy)
+        let fixes = straightFixes(gate: origin, course: 90, speed: 14, metresBefore: 500, metresAfter: 300, start: validDay)
+        let fired = try XCTUnwrap(fixes.firstIndex { engine.ingest($0).contains(where: isWarn) })
+        XCTAssertGreaterThan(Geo.distance(fixes[fired].coordinate, origin), 100, "still far from the street")
+        XCTAssertEqual(engine.replace(store: street, roads: nil).map(\.kind), [.passed])
+        XCTAssertEqual(fixes[(fired + 1)...].flatMap { engine.ingest($0) }.map(\.kind), [])
+        XCTAssertEqual(engine.ledger.entries.map(\.id), ["street:murcia-mayor"])
+    }
+
+    /// The process died in between: the ledger still has the circle's id when the new feed has its street.
+    func testARelaunchWithTheStreetInTheFeedIsNotWarnedTwice() throws {
+        let (_, street) = try beforeAndAfterPolylines(circleAt: 300)
+        let warned = PassLedger(entries: [PassLedger.Entry(id: "g-0", firedAt: validDay.addingTimeInterval(-5), level: .full)])
+        let resumed = engine(street, ledger: warned)
+        let first = resumed.ingest(makeFix(origin, t: validDay, speed: 14, course: 90))
+        XCTAssertEqual(first.map(\.kind), [.passed])
+        XCTAssertEqual(first.first?.radar?.passId, "g-0")
+        XCTAssertEqual(resumed.ledger.entries.map(\.id), ["street:murcia-mayor"])
+        XCTAssertTrue(resumed.ingest(makeFix(origin, t: validDay.addingTimeInterval(1), speed: 14, course: 90)).isEmpty)
+    }
+
+    /// A circle only shown so far (the pacing gap) was never heard: its street still gets its sentence.
+    func testAPacedRadarThatGainsAStreetIsStillSpoken() throws {
+        let (_, street) = try beforeAndAfterPolylines(circleAt: 300)
+        let paced = PassLedger(entries: [PassLedger.Entry(id: "g-0", firedAt: validDay.addingTimeInterval(-5), level: .visual, paced: true)])
+        let events = engine(street, ledger: paced).ingest(makeFix(origin, t: validDay, speed: 14, course: 90))
+        XCTAssertEqual(events.map(\.kind), [.passed, .warn(.full)])
+        XCTAssertNotNil(events.last?.phrase)
+    }
+
+    /// Several circles of one street, all warned: one entry is left, the open pass before a closed one, else the newest.
+    func testTheCirclesOfAStreetLeaveOnePass() {
+        func entry(_ id: String, _ seconds: Double, passed: Bool) -> PassLedger.Entry {
+            PassLedger.Entry(id: id, firedAt: t0.addingTimeInterval(seconds), passedAt: passed ? t0.addingTimeInterval(seconds + 10) : nil)
+        }
+        func left(_ entries: [PassLedger.Entry]) -> [PassLedger.Entry] {
+            var tracker = PassTracker(ledger: PassLedger(entries: entries))
+            for e in entries { tracker.move(e.id, to: "street:s", closed: false, now: t0.addingTimeInterval(60)) }
+            return tracker.ledger.entries
+        }
+        for entries in [[entry("a", 0, passed: false), entry("b", 30, passed: true)], [entry("b", 30, passed: true), entry("a", 0, passed: false)]] {
+            XCTAssertEqual(left(entries).map(\.id), ["street:s"])
+            XCTAssertNil(left(entries).first?.passedAt)
+        }
+        for entries in [[entry("a", 0, passed: true), entry("b", 30, passed: true)], [entry("b", 30, passed: true), entry("a", 0, passed: true)]] {
+            XCTAssertEqual(left(entries).map(\.firedAt), [t0.addingTimeInterval(30)])
+        }
+    }
+
+    // MARK: - A mid-road join restored after a relaunch
+
+    /// Joined 1 km past the gate, relaunched 80 s and 2 km later: 90 km/h, not the 180 of counting the way from the
+    /// gate twice. Entered 500 m before the gate, those 500 m still count.
+    func testTheAverageAfterARelaunchCountsOnlyTheRoadDriven() throws {
+        let start = origin
+        let bend = Geo.destination(from: start, bearingDegrees: 90, metres: 2500)
+        let end = Geo.destination(from: bend, bearingDegrees: 60, metres: 2500)
+        let line = Polyline(vertices: [start, bend, end])!
+        let radar = makeRadar(id: "avg", kind: .stretch, role: .averageSpeedSection, start: start, end: end, bidirectional: true)
+        let roads = RoadGeometry(shapes: ["avg": .line(line, gatesStart: [], gatesEnd: [])])
+
+        func average(forward: Bool, entry: Coordinate) -> Double? {
+            let state = DriveSnapshot.StretchState(
+                radar: radar, enteredAt: t0, entryGate: forward ? start : end, remainingMetres: 4000, entrySpeedMps: 25, entryCoordinate: entry
+            )
+            var tracker = StretchTracker(resuming: state)
+            let along = forward ? 3000 : line.length - 3000
+            let segment = line.project(line.coordinate(atAlong: along)).segmentBearing
+            let course = forward ? segment : Geo.normalize(segment + 180)
+            let fix = makeFix(line.coordinate(atAlong: along), t: t0.addingTimeInterval(80), speed: 25, course: course)
+            XCTAssertNil(tracker.ingest(fix, courseDegrees: course, warnDistance: 625, speedMps: 25, candidates: [], roads: roads, now: fix.timestamp))
+            return tracker.inside?.avgKmh
+        }
+
+        XCTAssertEqual(try XCTUnwrap(average(forward: true, entry: line.coordinate(atAlong: 1000))), 90, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(average(forward: false, entry: line.coordinate(atAlong: line.length - 1000))), 90, accuracy: 1)
+        let before = Geo.destination(from: start, bearingDegrees: 270, metres: 500)
+        XCTAssertEqual(try XCTUnwrap(average(forward: true, entry: before)), 3500 / 80 * 3.6, accuracy: 1)
+        let beyond = Geo.destination(from: end, bearingDegrees: 60, metres: 500)
+        XCTAssertEqual(try XCTUnwrap(average(forward: false, entry: beyond)), 3500 / 80 * 3.6, accuracy: 1)
+    }
 }
