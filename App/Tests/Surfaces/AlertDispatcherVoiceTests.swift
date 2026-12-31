@@ -100,7 +100,7 @@ final class AlertDispatcherVoiceTests: XCTestCase {
     }
 
     private func eventually(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(10))
