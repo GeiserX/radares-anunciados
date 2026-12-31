@@ -5,6 +5,8 @@
 package io.github.geiserx.radares.core
 
 import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.feed.FeedDecoder
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
@@ -35,6 +37,15 @@ object Fixtures {
     fun feedBytes(): ByteArray = File(dir, "feed-sample.geojson").readBytes()
 
     val store: RadarStore by lazy { RadarStore.load(feedBytes()) }
+
+    val vectorStore by lazy {
+        RadarStore(store.all + FeedDecoder.decode(File(dir, "feed-sample-roads.geojson").readBytes()))
+    }
+
+    val roads by lazy {
+        val data = File(dir, "roads-sample.json").readBytes()
+        RoadGeometry.decode(data).also { check(it.count == 8) }
+    }
 
     fun radar(id: String): Radar = store.radar(id) ?: error("fixture has no radar $id")
 

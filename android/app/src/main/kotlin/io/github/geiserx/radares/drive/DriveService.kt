@@ -27,6 +27,7 @@ import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.feed.FeedRefreshPolicy
 import io.github.geiserx.radares.surfaces.Notifier
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.util.concurrent.Executors
@@ -59,7 +60,7 @@ class DriveService : LifecycleService() {
                     val ledger = graph.ledger.load().prune(Instant.now())
                     // The stretch belongs to the drive that was inside it: a drive restored after a process death
                     // keeps it, a new drive never does (SPEC 5).
-                    AlertEngine(store, if (resuming) ledger else ledger.copy(stretch = null))
+                    AlertEngine(store, if (resuming) ledger else ledger.copy(stretch = null), graph.roads.roads.value)
                 }
             },
             sink = graph.dispatcher,
@@ -81,8 +82,12 @@ class DriveService : LifecycleService() {
             graph.snapshot.value = if (on) snapshot else null
             graph.driveOn.value = on
         }
-        // A feed downloaded mid-drive warns at once, not on the next drive.
-        lifecycleScope.launch { graph.feed.store.collect { store -> store?.let(controller::replaceStore) } }
+        // A sidecar can arrive after its feed, including during a restored drive.
+        lifecycleScope.launch {
+            combine(graph.feed.store, graph.roads.roads, ::Pair).collect { (store, roads) ->
+                if (store != null) controller.replaceStore(store, roads)
+            }
+        }
         running = this
         main.postDelayed(tick, 1000)
     }

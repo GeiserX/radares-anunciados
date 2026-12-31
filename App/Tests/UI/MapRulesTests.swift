@@ -74,7 +74,7 @@ final class MapRulesTests: XCTestCase {
         }
         XCTAssertEqual(ids([through, far], roadLine: roadFor), ["through"])
         let item = MapRules.nearby(store: RadarStore(radars: [through]), centre: leon, on: today, roadLine: roadFor).first
-        XCTAssertEqual(item?.line, throughRoad)
+        XCTAssertEqual(item?.lines, [throughRoad])
     }
 
     /// A stretch without road geometry in `roads.json` emits no 2-point straight crow-flies chord: when `start` is in
@@ -87,7 +87,7 @@ final class MapRulesTests: XCTestCase {
         )
         let items = MapRules.nearby(store: RadarStore(radars: [unmatched]), centre: leon, on: today) { _ in nil }
         let item = try XCTUnwrap(items.first, "marker at start inside box is still shown")
-        XCTAssertNil(item.line, "must never draw a 2-point straight crow-flies chord")
+        XCTAssertTrue(item.lines.isEmpty, "must never draw a 2-point straight crow-flies chord")
         XCTAssertNil(item.lineStyle)
         XCTAssertEqual(item.markerCoordinate, unmatched.start)
 
@@ -156,7 +156,7 @@ final class MapRulesTests: XCTestCase {
             on: today
         ) { _ in nil }
         let unmatchedSectionItem = try XCTUnwrap(unmatchedSection.first)
-        XCTAssertNil(unmatchedSectionItem.line)
+        XCTAssertTrue(unmatchedSectionItem.lines.isEmpty)
         XCTAssertNil(unmatchedSectionItem.endCapCoordinate, "average-speed section without road geometry has no end-cap dot")
     }
 
@@ -170,14 +170,14 @@ final class MapRulesTests: XCTestCase {
         XCTAssertEqual(ids([bowedChord]), [], "the chord 9 km north misses the box")
         let items = MapRules.nearby(store: RadarStore(radars: [bowedChord]), centre: leon, on: today) { $0 == "bowed" ? road : nil }
         let item = try XCTUnwrap(items.first, "the road through the centre keeps it")
-        XCTAssertEqual(item.line, road)
+        XCTAssertEqual(item.lines, [road])
 
         let point = Radar(id: "p", kind: .fixed, role: .point, start: leon, name: "p", source: "dgt", attribution: "")
         let pointItem = try XCTUnwrap(
             MapRules.nearby(store: RadarStore(radars: [point]), centre: leon, on: today) { _ in road }.first,
             "a point at the centre is drawn"
         )
-        XCTAssertNil(pointItem.line, "a point never gets a line, even when a road is supplied")
+        XCTAssertTrue(pointItem.lines.isEmpty, "a point never gets a line, even when a road is supplied")
     }
 
     func testTheRegionOnScreenDecidesTheRadiusWithinItsLimits() {
@@ -304,7 +304,8 @@ final class MapRulesTests: XCTestCase {
         let item = try XCTUnwrap(items.first)
         XCTAssertTrue(["b", "c"].contains(item.id), "the middle, not an end: \(item.id)")
         XCTAssertTrue(item.isStreet)
-        let line = try XCTUnwrap(item.line)
+        let line = try XCTUnwrap(item.lines.first)
+        XCTAssertEqual(item.lines.count, 1)
         let ends = ["a", "b", "c", "d"].map { id in points.first { $0.id == id }!.start }
         XCTAssertTrue(line == ends || line == ends.reversed(), "from one end to the other")
         XCTAssertEqual(store.all.count, 4)
@@ -320,7 +321,107 @@ final class MapRulesTests: XCTestCase {
         let items = MapRules.nearby(store: RadarStore(radars: points), centre: leon, on: today)
         XCTAssertEqual(items.count, 3)
         XCTAssertEqual(items.filter(\.isStreet).count, 2)
-        XCTAssertNil(items.first { $0.id == "alone" }?.line)
+        XCTAssertTrue(items.first { $0.id == "alone" }?.lines.isEmpty ?? false)
+    }
+
+    /// Multipart street with real `streetLines`: draws separate polylines without connecting them, groups all circles
+    /// by `street` ID, places the single marker at the arc-length midpoint of the longest road part, and checks
+    /// viewport visibility against every part.
+    func testMultipartStreetDrawsSeparatePolylinesAndPlacesMarkerOnLongestPart() throws {
+        let shortPart = Polyline(vertices: [
+            leon,
+            Geo.destination(from: leon, bearingDegrees: 90, metres: 300)
+        ])!
+        let longStart = Geo.destination(from: leon, bearingDegrees: 0, metres: 100)
+        let longEnd = Geo.destination(from: longStart, bearingDegrees: 90, metres: 1_200)
+        let longPart = Polyline(vertices: [longStart, Geo.destination(from: longStart, bearingDegrees: 90, metres: 600), longEnd])!
+        let expectedMid = longPart.coordinate(atAlong: longPart.length / 2)
+
+        let r0 = Radar(
+            id: "ms-0", kind: .mobileAnnounced, role: .point, start: leon,
+            name: "Avenida Doble", validFrom: day(0), validTo: day(2), source: "murcia", attribution: "",
+            street: "murcia-avenida-doble", streetLines: [shortPart, longPart]
+        )
+        let r1 = Radar(
+            id: "ms-1", kind: .mobileAnnounced, role: .point, start: longEnd,
+            name: "Avenida Doble", validFrom: day(0), validTo: day(2), source: "murcia", attribution: "",
+            street: "murcia-avenida-doble", streetLines: [shortPart, longPart]
+        )
+
+        let items = MapRules.nearby(store: RadarStore(radars: [r0, r1]), centre: leon, on: today)
+        XCTAssertEqual(items.count, 1, "all circles of one street collapse to one item")
+        let item = try XCTUnwrap(items.first)
+        XCTAssertTrue(item.isStreet)
+        XCTAssertEqual(item.lineStyle, .street)
+        XCTAssertEqual(item.lines, [shortPart.vertices, longPart.vertices], "parts stay separate, never connected")
+        XCTAssertEqual(Geo.distance(item.markerCoordinate, expectedMid), 0, accuracy: 2, "marker sits at midpoint of longest part")
+
+        // Single-circle street with streetLines still renders its road line.
+        let singleItems = MapRules.nearby(store: RadarStore(radars: [r0]), centre: leon, on: today)
+        XCTAssertEqual(singleItems.count, 1)
+        XCTAssertEqual(singleItems.first?.lines.count, 2)
+
+        // Viewport visibility: centre the box 5.3 km east of `longEnd`? Put `shortPart` inside and `longPart` midpoint outside.
+        let farCentre = Geo.destination(from: longEnd, bearingDegrees: 90, metres: 4_800)
+        // `expectedMid` is 600 m west of `longEnd` -> 5,400 m west of `farCentre` (outside 5 km box),
+        // while `longEnd` is 4,800 m west (inside 5 km box).
+        let edgeItems = MapRules.nearby(store: RadarStore(radars: [r0, r1]), centre: farCentre, radius: 5_000, on: today)
+        XCTAssertEqual(edgeItems.count, 1, "street is visible when any part enters the box, even if midpoint is off-screen")
+
+        // Expired street with streetLines is not drawn.
+        let expired = Radar(
+            id: "ms-exp", kind: .mobileAnnounced, role: .point, start: leon,
+            name: "Avenida Doble", validFrom: day(-5), validTo: day(-1), source: "murcia", attribution: "",
+            street: "murcia-expired", streetLines: [shortPart, longPart]
+        )
+        XCTAssertTrue(MapRules.nearby(store: RadarStore(radars: [expired]), centre: leon, on: today).isEmpty)
+    }
+
+    /// Idle nearest-radar distance uses minimum distance to street polylines and stretch road polylines rather than
+    /// only circle centres or stretch endpoints.
+    func testNearestIdleUsesRoadPolylineDistancesForStreetsAndStretches() throws {
+        // Street circle centre is 1,000 m east, but its road line passes right through `leon`.
+        let streetStart = Geo.destination(from: leon, bearingDegrees: 90, metres: 1_000)
+        let streetPoly = Polyline(vertices: [leon, streetStart])!
+        let street = Radar(
+            id: "st-0", kind: .mobileAnnounced, role: .point, start: streetStart,
+            name: "Calle Cerca", validFrom: day(0), validTo: day(2), source: "murcia", attribution: "",
+            street: "murcia-cerca", streetLines: [streetPoly]
+        )
+        let fixed = Radar(
+            id: "fx-0", kind: .fixed, role: .point,
+            start: Geo.destination(from: leon, bearingDegrees: 0, metres: 400),
+            name: "Fijo", source: "dgt", attribution: ""
+        )
+        let nearestStreet = try XCTUnwrap(MapRules.nearestIdle(store: RadarStore(radars: [street, fixed]), near: leon, on: today))
+        XCTAssertEqual(nearestStreet.radar.id, "st-0")
+        XCTAssertEqual(nearestStreet.metres, 0, accuracy: 2, "distance to street polyline, not 1000 m circle centre")
+
+        // Bowed stretch whose gates are 6 km away, but its snapped road polyline passes 50 m north of `leon`.
+        let north50 = Geo.destination(from: leon, bearingDegrees: 0, metres: 50)
+        let bowed = stretch(
+            "bowed-idle",
+            from: Geo.destination(from: leon, bearingDegrees: 270, metres: 6_000),
+            to: Geo.destination(from: leon, bearingDegrees: 90, metres: 6_000)
+        )
+        let road = Polyline(vertices: [bowed.start, north50, bowed.end!])!
+        let roads = RoadGeometry(shapes: [bowed.id: .line(road, gatesStart: [], gatesEnd: [])])
+        let nearestStretch = try XCTUnwrap(MapRules.nearestIdle(store: RadarStore(radars: [bowed, fixed]), roads: roads, near: leon, on: today))
+        XCTAssertEqual(nearestStretch.radar.id, "bowed-idle")
+        XCTAssertEqual(nearestStretch.metres, 50, accuracy: 5, "distance to stretch road polyline, not 6 km gate")
+    }
+
+    /// The road index compares boxes: a road at the corner of the box is a candidate 6.4 km away with a 5 km radius.
+    func testNearestIdleLeavesOutARoadBeyondTheRadius() throws {
+        let corner = Geo.destination(from: Geo.destination(from: leon, bearingDegrees: 0, metres: 4_500), bearingDegrees: 90, metres: 4_500)
+        let away = stretch("corner", from: corner, to: Geo.destination(from: corner, bearingDegrees: 45, metres: 6_000))
+        let road = Polyline(vertices: [away.start, away.end!])!
+        let roads = RoadGeometry(shapes: [away.id: .line(road, gatesStart: [], gatesEnd: [])])
+        let store = RadarStore(radars: [away])
+        XCTAssertEqual(roads.lineCandidates(near: leon, within: 5_000), ["corner"], "the boxes do meet")
+        XCTAssertNil(MapRules.nearestIdle(store: store, roads: roads, near: leon, within: 5_000, on: today))
+        let wider = try XCTUnwrap(MapRules.nearestIdle(store: store, roads: roads, near: leon, within: 7_000, on: today))
+        XCTAssertEqual(wider.metres, 6_364, accuracy: 30)
     }
 
     func testOnlyTheSameAnnouncementIsMerged() {

@@ -118,8 +118,14 @@ public struct StretchTracker: Sendable {
                 if lineMisses >= Thresholds.stretchPolylineLossFixes { lineLost = true }
             }
             if pathUnknown {
-                if let fromEntryOnLine, let entry = state.entryCoordinate {
-                    pathMetres = Geo.distance(entry, state.entryGate) + fromEntryOnLine
+                if let line, let fromEntryOnLine, let entry = state.entryCoordinate {
+                    // Entered before the gate: the way to it counts too. Joined past it: only the road since the join.
+                    let p = line.project(entry)
+                    let entryProgress = forward ? p.alongMetres : line.length - p.alongMetres
+                    let onLine = p.lateralMetres <= RoadApproach.lateralLimit(accuracy: Thresholds.stretchPolylineLossMaxAccuracyM)
+                    pathMetres = onLine && entryProgress > 0
+                        ? max(0, fromEntryOnLine - entryProgress)
+                        : Geo.distance(entry, state.entryGate) + fromEntryOnLine
                 } else {
                     pathMetres = state.entryCoordinate.map { Geo.distance($0, fix.coordinate) } ?? along
                 }

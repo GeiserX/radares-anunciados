@@ -7,6 +7,8 @@ package io.github.geiserx.radares
 
 import io.github.geiserx.radares.core.InstantSerializer
 import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.feed.FeedDecoder
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
 import kotlinx.serialization.json.Json
@@ -28,13 +30,16 @@ object Fixtures {
 
     val store: RadarStore by lazy { RadarStore.load(File(dir, "feed-sample.geojson").readBytes()) }
 
+    val vectorStore by lazy { RadarStore(store.all + FeedDecoder.decode(File(dir, "feed-sample-roads.geojson").readBytes())) }
+    val roads by lazy { RoadGeometry.decode(File(dir, "roads-sample.json").readBytes()) }
+
     data class Expected(val kind: String, val radar: String?, val level: String?, val spoken: String?, val opposite: Boolean?)
 
     data class Vector(
         val name: String,
         val locale: Locale,
         val negativeControl: Boolean,
-        /** Drives over the road fixture: the Kotlin core has no road rule yet, so the app skips these as the core does. */
+        val roadsDisabled: Boolean,
         val roadFixture: Boolean,
         val fixes: List<Fix>,
         val expected: List<Expected>,
@@ -42,7 +47,7 @@ object Fixtures {
 
     fun vectors(): List<Vector> {
         val files = File(dir, "vectors").listFiles { f -> f.extension == "json" }.orEmpty().sortedBy { it.name }
-        check(files.size >= 28) { "expected at least 28 vectors, found ${files.size}" }
+        check(files.size >= 51) { "expected at least 51 vectors, found ${files.size}" }
         return files.map { parse(it) }
     }
 
@@ -54,6 +59,7 @@ object Fixtures {
             name = o.str("name") ?: file.nameWithoutExtension,
             locale = Locale.forLanguageTag(o.str("locale") ?: "es-ES"),
             negativeControl = o["negativeControl"]?.jsonPrimitive?.booleanOrNull ?: false,
+            roadsDisabled = o["roadsDisabled"]?.jsonPrimitive?.booleanOrNull ?: false,
             roadFixture = o["roadFixture"]?.jsonPrimitive?.booleanOrNull ?: false,
             fixes = o.getValue("fixes").jsonArray.map { e ->
                 val f = e.jsonObject

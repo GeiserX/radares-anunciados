@@ -34,7 +34,7 @@ class AlertDispatcher(
             is AlertEvent.Kind.Warn -> alert(event, kind.level, fix)
             // The level the core meant: an entry with no sentence is a visual row, like a paced point.
             AlertEvent.Kind.StretchEntered -> alert(event, if (event.phrase == null) Level.VISUAL else Level.FULL, fix)
-            AlertEvent.Kind.Passed -> event.radar?.let { poster.removeRadar(it.id) }
+            AlertEvent.Kind.Passed -> event.notificationIds.forEach(poster::removeRadar)
             is AlertEvent.Kind.StretchExited -> event.phrase?.takeIf { it.spoken.isNotEmpty() }?.let { phrase ->
                 val error = speaker.speak(phrase.spoken)
                 events.speech(phrase.spoken, error)
@@ -48,7 +48,7 @@ class AlertDispatcher(
         val sinks = mutableListOf<AppEvents.Sink>()
         // The banner first: a slow voice engine never holds it back.
         notificationPhrase(event, level, locale)?.let { text ->
-            val tag = "${event.radar?.id ?: "radar"}#${nextPassSeq()}"
+            val tag = "${event.notificationIds.firstOrNull() ?: "radar"}#${nextPassSeq()}"
             val error = poster.post(NotificationText(text.title, text.body), tag, silent = level == Level.VISUAL)
             events.notificationPosted(tag, error)
             sinks += AppEvents.Sink("notification", error == null, error)
@@ -69,6 +69,7 @@ class AlertDispatcher(
          * ", sentido contrario" in the title when the radar is for the other carriageway. Null when there is no radar.
          */
         fun notificationPhrase(event: AlertEvent, level: Level, locale: Locale): Phrase? {
+            if (event.content.hidden) return null
             if (level == Level.FULL) event.phrase?.let { return it }
             if (event.radar == null) return null
             val made = Phrasing.make(event, locale)

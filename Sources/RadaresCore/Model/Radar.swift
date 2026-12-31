@@ -69,6 +69,10 @@ public struct Radar: Sendable, Codable, Identifiable, Hashable {
     public let attribution: String
     public let url: URL?
     public let province: String?
+    /// Stable ID shared by all circles of one announced street, when published by the feed.
+    public let street: String?
+    /// Decoded road polylines for an announced street; empty when the feed supplies none.
+    public let streetLines: [Polyline]
 
     public init(
         id: String,
@@ -93,7 +97,9 @@ public struct Radar: Sendable, Codable, Identifiable, Hashable {
         source: String,
         attribution: String,
         url: URL? = nil,
-        province: String? = nil
+        province: String? = nil,
+        street: String? = nil,
+        streetLines: [Polyline] = []
     ) {
         self.id = id
         self.kind = kind
@@ -118,6 +124,83 @@ public struct Radar: Sendable, Codable, Identifiable, Hashable {
         self.attribution = attribution
         self.url = url
         self.province = province
+        self.street = street
+        self.streetLines = streetLines
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, role, start, end, chordMetres, roadMetres, name, road, kmFrom, kmTo, maxspeed
+        case bearing, bidirectional, directionConfidence, directionText, validFrom, validTo, active
+        case source, attribution, url, province, street, streetLines
+    }
+
+    /// `street` and `streetLines` default to nil / empty when absent, so snapshots and ledgers written before they
+    /// existed still decode.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        role = try c.decode(Role.self, forKey: .role)
+        start = try c.decode(Coordinate.self, forKey: .start)
+        end = try c.decodeIfPresent(Coordinate.self, forKey: .end)
+        chordMetres = try c.decodeIfPresent(Double.self, forKey: .chordMetres)
+        roadMetres = try c.decodeIfPresent(Double.self, forKey: .roadMetres)
+        name = try c.decode(String.self, forKey: .name)
+        road = try c.decodeIfPresent(String.self, forKey: .road)
+        kmFrom = try c.decodeIfPresent(Double.self, forKey: .kmFrom)
+        kmTo = try c.decodeIfPresent(Double.self, forKey: .kmTo)
+        maxspeed = try c.decodeIfPresent(Int.self, forKey: .maxspeed)
+        bearing = try c.decodeIfPresent(Double.self, forKey: .bearing)
+        bidirectional = try c.decode(Bool.self, forKey: .bidirectional)
+        directionConfidence = try c.decodeIfPresent(DirectionConfidence.self, forKey: .directionConfidence)
+        directionText = try c.decodeIfPresent(String.self, forKey: .directionText)
+        validFrom = try c.decodeIfPresent(Date.self, forKey: .validFrom)
+        validTo = try c.decodeIfPresent(Date.self, forKey: .validTo)
+        active = try c.decode(Bool.self, forKey: .active)
+        source = try c.decode(String.self, forKey: .source)
+        attribution = try c.decode(String.self, forKey: .attribution)
+        url = try c.decodeIfPresent(URL.self, forKey: .url)
+        province = try c.decodeIfPresent(String.self, forKey: .province)
+        street = try c.decodeIfPresent(String.self, forKey: .street)
+        streetLines = try c.decodeIfPresent([Polyline].self, forKey: .streetLines) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(role, forKey: .role)
+        try c.encode(start, forKey: .start)
+        try c.encodeIfPresent(end, forKey: .end)
+        try c.encodeIfPresent(chordMetres, forKey: .chordMetres)
+        try c.encodeIfPresent(roadMetres, forKey: .roadMetres)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(road, forKey: .road)
+        try c.encodeIfPresent(kmFrom, forKey: .kmFrom)
+        try c.encodeIfPresent(kmTo, forKey: .kmTo)
+        try c.encodeIfPresent(maxspeed, forKey: .maxspeed)
+        try c.encodeIfPresent(bearing, forKey: .bearing)
+        try c.encode(bidirectional, forKey: .bidirectional)
+        try c.encodeIfPresent(directionConfidence, forKey: .directionConfidence)
+        try c.encodeIfPresent(directionText, forKey: .directionText)
+        try c.encodeIfPresent(validFrom, forKey: .validFrom)
+        try c.encodeIfPresent(validTo, forKey: .validTo)
+        try c.encode(active, forKey: .active)
+        try c.encode(source, forKey: .source)
+        try c.encode(attribution, forKey: .attribution)
+        try c.encodeIfPresent(url, forKey: .url)
+        try c.encodeIfPresent(province, forKey: .province)
+        try c.encodeIfPresent(street, forKey: .street)
+        if !streetLines.isEmpty {
+            try c.encode(streetLines, forKey: .streetLines)
+        }
+    }
+
+    /// The key of a pass and of its notification: an announced street with road polylines is one thing to warn about,
+    /// whichever of its circles stands for it; anything else is itself. The same key on Android.
+    public var passId: String {
+        if !streetLines.isEmpty, let street { return "street:\(street)" }
+        return id
     }
 
     /// True for lines (stretches); the two gates are `start` and `end`.

@@ -8,7 +8,7 @@
 
 import Foundation
 
-public struct Polyline: Sendable, Hashable {
+public struct Polyline: Sendable, Hashable, Codable {
     /// Vertices in the order of the file: for an approach, the direction of travel, ending at the radar.
     public let vertices: [Coordinate]
     /// Metres from the first vertex to each vertex, measured in the flat frame.
@@ -225,6 +225,20 @@ public struct Polyline: Sendable, Hashable {
 
     public static func == (a: Polyline, b: Polyline) -> Bool { a.vertices == b.vertices }
     public func hash(into hasher: inout Hasher) { hasher.combine(vertices) }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode([Coordinate].self)
+        guard let line = Polyline(vertices: raw) else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Polyline requires at least two distinct vertices")
+        }
+        self = line
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(vertices)
+    }
 }
 
 /// A latitude/longitude box in degrees.

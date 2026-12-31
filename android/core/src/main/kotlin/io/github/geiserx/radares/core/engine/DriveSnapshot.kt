@@ -36,7 +36,7 @@ data class DriveSnapshot(
         val enteredAt: Instant,
         /// The gate the car came in through.
         val entryGate: Coordinate,
-        /// Chord minus the projection of the car onto it, "aprox.".
+        /// Distance remaining along the matched road, or the chord when the road is unavailable.
         val remainingMetres: Double? = null,
         /// Average-speed sections only: path length since entry over elapsed time, km/h.
         val avgKmh: Double? = null,

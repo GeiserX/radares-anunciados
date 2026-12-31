@@ -100,7 +100,7 @@ final class AlertDispatcherVoiceTests: XCTestCase {
     }
 
     private func eventually(_ what: String, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(10))
@@ -177,6 +177,26 @@ final class AlertDispatcherVoiceTests: XCTestCase {
         await pass.value
         await dispatcher.handle(event(.driveEnded))
         await eventually("the voice queue is empty") { voice.ended == 1 }
+        XCTAssertEqual(notifications.delivered, [])
+    }
+
+    /// A feed replaced mid-drive can make another circle stand for the announced street: its pass still removes the
+    /// notification the first circle posted, and a late voice failure does not bring it back.
+    func testAReplacedCircleOfAStreetRemovesTheNotificationOfTheFirst() async {
+        func street(_ kind: AlertEvent.Kind, id: String) -> AlertEvent {
+            let start = Coordinate(latitude: 37.98, longitude: -1.12)
+            let end = Coordinate(latitude: 37.98, longitude: -1.11)
+            let radar = Radar(
+                id: id, kind: .mobileAnnounced, role: .point, start: start, name: "Calle Mayor", source: "murcia", attribution: "",
+                street: "murcia-calle-mayor", streetLines: [Polyline(vertices: [start, end])!]
+            )
+            return AlertEvent(kind: kind, radar: radar, distance: 4, phrase: event(kind).phrase, content: event(kind).content)
+        }
+        let (voice, notifications) = (FakeVoice(.speaks), FakeNotifications())
+        let dispatcher = AlertDispatcher(speech: voice, notifier: notifications)
+        await dispatcher.handle(street(.warn(.full), id: "murcia-0"))
+        XCTAssertEqual(notifications.delivered.count, 1)
+        await dispatcher.handle(street(.passed, id: "murcia-1"))
         XCTAssertEqual(notifications.delivered, [])
     }
 }

@@ -40,6 +40,10 @@ data class PassLedger(
         /// Demoted to `VISUAL` only by the pacing gap, and not named in another radar's sentence: may be upgraded to
         /// `FULL` once the gap is over.
         val paced: Boolean = false,
+        val held: Boolean = false,
+        val hidden: Boolean = false,
+        /// The tags already posted for this pass keep their original keys when circles become one street.
+        val notificationIds: List<String> = listOf(id),
     ) {
         /// Both cooldown conditions hold: the minutes have gone by and the car has been far enough away.
         fun cooldownOver(now: Instant): Boolean =

@@ -11,7 +11,10 @@ package io.github.geiserx.radares.core.engine
 
 import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.feed.RadarStore
+import io.github.geiserx.radares.core.feed.isAlertable
 import io.github.geiserx.radares.core.geo.Geo
+import io.github.geiserx.radares.core.model.DirectionConfidence
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.core.health.StretchExitReason
 import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
@@ -28,6 +31,7 @@ import kotlin.math.min
 class AlertEngine(
     private var store: RadarStore,
     ledger: PassLedger,
+    private var roads: RoadGeometry? = null,
     private val now: () -> Instant = Instant::now,
     private val locale: Locale = Locale.getDefault(),
 ) {
@@ -44,6 +48,10 @@ class AlertEngine(
     private var histories: MutableMap<String, List<Double>> = mutableMapOf()
     /// Fired points not yet passed: the minimum seen and the run of increases after it.
     private var passing: MutableMap<String, PassWatch> = mutableMapOf()
+    private val roadHistories = mutableMapOf<String, RoadHistory>()
+    private val offRoadRuns = mutableMapOf<String, Int>()
+    private val sinceRoadMatch = mutableMapOf<String, Int>()
+    private val streetMisses = mutableMapOf<String, Int>()
     private var lastSpokenAt: Instant? = null
     private var lastPassed: Pair<Radar, Instant>? = null
     private var current: DriveSnapshot
@@ -93,32 +101,64 @@ class AlertEngine(
     /// histories stay, so nothing is said twice. A fired radar the new feed no longer has is
     /// closed here, because no later fix can see it pass: its `Passed` event is returned, with no sentence and no
     /// "Radar superado" card, so the surfaces take its notification down.
-    fun replace(store: RadarStore): List<AlertEvent> {
-        if (store === this.store) return emptyList()
+    fun replace(store: RadarStore, roads: RoadGeometry? = this.roads): List<AlertEvent> {
+        if (store === this.store && roads === this.roads) return emptyList()
         val old = this.store
         this.store = store
-        val t = recentFixes.lastOrNull()?.timestamp ?: now()
-        val events = mutableListOf<AlertEvent>()
-        for (id in passes.firedIds) {
-            if (store.radar(id) != null || stretches.inside?.radar?.id == id) continue
-            passes.markPassed(id, t)
+        if (roads !== this.roads) {
+            roadHistories.clear()
+            offRoadRuns.clear()
+            sinceRoadMatch.clear()
+            this.roads = roads
+        }
+        val t = previousFix?.timestamp ?: now()
+        val events = moveToStreets(previousFix, t)
+        for (entry in passes.ledger.entries) {
+            val id = entry.id
+            if (store.passRadar(id, t) != null || stretches.inside?.radar?.id == id) continue
+            // Optional lines disappeared. Even a street already in cooldown can return as several points.
+            val circles = old.streetMembers(id).mapNotNull { member ->
+                store.radar(member.id)?.takeIf { it.kind == Kind.MOBILE_ANNOUNCED && it.passId == it.id }?.id
+            }
+            if (circles.isNotEmpty()) passes.move(entry, circles, close = true, now = t)
+            else passes.markPassed(id, t)
             passing.remove(id)
-            val radar = old.radar(id) ?: continue
-            events.add(AlertEvent(kind = AlertEvent.Kind.Passed, radar = radar, content = DriveContent.watching(t, locale)))
+            streetMisses.remove(id)
+            if (entry.passedAt != null || entry.hidden) continue
+            val radar = old.passRadar(id, t) ?: continue
+            events.add(AlertEvent(AlertEvent.Kind.Passed, radar, content = DriveContent.watching(t, locale),
+                notificationIds = entry.notificationIds))
+        }
+        return events
+    }
+
+    /// Retire point notifications under their original tags. Only a car already on the street can leave it.
+    private fun moveToStreets(fix: Fix?, t: Instant): MutableList<AlertEvent> {
+        val events = mutableListOf<AlertEvent>()
+        for (entry in passes.ledger.entries) {
+            val radar = store.radar(entry.id) ?: continue
+            if (radar.passId == entry.id) continue
+            val onStreet = fix != null && RoadApproach.minLateral(radar.streetLines, fix.coordinate) <=
+                RoadApproach.lateralLimit(fix.horizontalAccuracy)
+            passes.move(entry, listOf(radar.passId), close = !onStreet, now = t)
+            passing.remove(entry.id)
+            if (entry.passedAt != null || entry.hidden) continue
+            events.add(AlertEvent(AlertEvent.Kind.Passed, radar.copy(streetLines = emptyList()),
+                content = DriveContent.watching(t, locale), notificationIds = entry.notificationIds))
         }
         return events
     }
 
     // Ingest
 
-    /// How a point fires on this fix: a new warning, or the one upgrade of a fire demoted by the pacing gap.
-    private enum class Fire { NORMAL, UPGRADE }
+    private enum class Fire { NORMAL, HELD, HIDDEN, UPGRADE }
 
     private data class Firing(val radar: Radar, val approach: Approach, val fire: Fire)
 
     fun ingest(fix: Fix): List<AlertEvent> {
         val t = fix.timestamp
-        val events = mutableListOf<AlertEvent>()
+        // A restored ledger can predate the street geometry. The first fix decides whether the pass stays open.
+        val events = if (previousFix == null) moveToStreets(fix, t) else mutableListOf()
 
         val window = courseWindow(previousFix?.let { t.secondsSince(it.timestamp) })
         recentFixes.removeAll { t.secondsSince(it.timestamp) > window }
@@ -133,20 +173,30 @@ class AlertEngine(
         val median = WarnPolicy.medianSpeed(speeds)
         val warn = WarnPolicy.warnDistance(median ?: 0.0)
 
-        val candidates = store.candidates(fix.coordinate, warn + Thresholds.candidateBandM, t)
+        val band = warn + Thresholds.candidateBandM
+        val candidates = store.candidates(fix.coordinate, band, t).toMutableList()
+        // Keep the gate candidates too, even when a stretch bows well away from its chord.
+        roads?.let { geometry ->
+            val have = candidates.mapTo(mutableSetOf()) { it.id }
+            for (id in geometry.lineCandidates(fix.coordinate, band)) {
+                if (id in have) continue
+                val radar = store.radar(id) ?: continue
+                if (radar.isLine && radar.isAlertable(t)) candidates.add(radar)
+            }
+        }
 
         // The 2 km half of the cooldown: how far the car has been from every fired radar.
         for (entry in passes.ledger.entries) {
             if (!(entry.farthestMetres < Thresholds.cooldownM)) continue
-            val radar = store.radar(entry.id) ?: continue
-            passes.observe(entry.id, RadarStore.gateDistance(fix.coordinate, radar))
+            val radar = store.passRadar(entry.id, t) ?: continue
+            passes.observe(entry.id, if (radar.hasStreetLines) RadarStore.distance(fix.coordinate, radar) else RadarStore.gateDistance(fix.coordinate, radar))
         }
 
         // Stretches first: an entry is one event, an exit another, never both on one fix.
         // A section shown for the opposite flow may still be entered on the way back (`fullOnly`).
         val shownOpposite = candidates.filter { it.isLine && !passes.canFire(it.id, t) && passes.firedOpposite(it.id) }.map { it.id }.toSet()
         val lines = candidates.filter { it.isLine && (passes.canFire(it.id, t) || it.id in shownOpposite) }
-        when (val change = stretches.ingest(fix, course, warn, median, lines, t, shownOpposite)) {
+        when (val change = stretches.ingest(fix, course, warn, median, lines, t, shownOpposite, roads)) {
             is StretchTracker.Change.Entered -> {
                 val radar = change.radar
                 val approach = change.approach
@@ -178,8 +228,24 @@ class AlertEngine(
         // Points (design 2.3): record the distance history, evaluate, arm or fire.
         val fires = mutableListOf<Firing>()
         val seen = mutableSetOf<String>()
+        val matches = mutableMapOf<String, RoadMatch>()
         for (radar in candidates) {
             if (radar.isLine) continue
+            if (radar.hasStreetLines) {
+                if (course == null) continue
+                val id = radar.passId
+                val fire = when {
+                    passes.canFire(id, t) -> Fire.NORMAL
+                    passes.canUpgradePaced(id) -> Fire.UPGRADE
+                    else -> continue
+                }
+                val m = RoadApproach.match(radar.streetLines, fix.coordinate, course, fix.horizontalAccuracy, backward = true) ?: continue
+                // The car is already on the announced street. No fixed camera lies ahead at a known distance.
+                val approach = Approach(ahead = true, closing = true, inRange = true, directionMatch = true, late = false,
+                    distanceMetres = m.projection.lateralMetres, crossTrackMetres = m.projection.lateralMetres)
+                fires.add(Firing(radar, approach, fire))
+                continue
+            }
             seen.add(radar.id)
             val previous = histories[radar.id] ?: emptyList()
             val distance = Geo.distance(fix.coordinate, radar.start)
@@ -188,45 +254,75 @@ class AlertEngine(
             if (h.size > 8) h.removeAt(1)
             histories[radar.id] = h
 
+            val id = radar.id
+            val parts = roads?.approaches(id)
+            if (parts != null) {
+                val off = fix.horizontalAccuracy <= Thresholds.roadOffMaxAccuracyM &&
+                    RoadApproach.minLateral(parts, fix.coordinate) > Thresholds.roadOffLateralM
+                offRoadRuns[id] = if (off) (offRoadRuns[id] ?: 0) + 1 else 0
+                val match = course?.let { RoadApproach.evaluate(parts, fix, it, median, roadHistories[id], warn) }
+                if (match != null) {
+                    roadHistories[id] = match.history
+                    matches[id] = match
+                    sinceRoadMatch[id] = 0
+                } else {
+                    roadHistories.remove(id)
+                    sinceRoadMatch[id]?.let { sinceRoadMatch[id] = it + 1 }
+                }
+            }
             if (course == null) continue
-            val canFire = passes.canFire(radar.id, t)
-            val firedOpposite = passes.firedOpposite(radar.id)
-            if (!canFire && !firedOpposite && !passes.canUpgradePaced(radar.id)) continue
-            val approach = ApproachEvaluator.evaluate(radar.start, radar.bearing, radar.bidirectional, fix, course, previous, warn)
-            if (!canFire) {
-                // Only a full approach counts here. Shown for the other flow before: this is the monitored one, a new
-                // warning. Demoted by the pacing gap: the same warning, spoken once the gap is over.
-                if (approach.level == Level.FULL) fires.add(Firing(radar, approach, if (firedOpposite) Fire.NORMAL else Fire.UPGRADE))
-            } else if (approach.level != null) {
-                fires.add(Firing(radar, approach, Fire.NORMAL))
-            } else if (approach.ahead) {
-                passes.arm(radar.id)
-            } else {
-                passes.disarm(radar.id)
+            val road = matches[id]?.approach
+            val offRoad = parts != null && (offRoadRuns[id] ?: 0) >= Thresholds.roadOffFixes
+            val recent = parts != null && (sinceRoadMatch[id] ?: Int.MAX_VALUE) < Thresholds.roadOffFixes
+            val approach = road ?: ApproachEvaluator.evaluate(radar.start, radar.bearing, radar.bidirectional, fix, course, previous, warn)
+            if (passes.canFire(id, t)) {
+                when (approach.level) {
+                    Level.FULL -> when {
+                        road != null -> fires.add(Firing(radar, approach, Fire.NORMAL))
+                        offRoad -> fires.add(Firing(radar, approach, Fire.HELD))
+                        !recent -> fires.add(Firing(radar, approach, Fire.NORMAL))
+                    }
+                    Level.VISUAL -> fires.add(Firing(radar, approach,
+                        if (radar.directionConfidence == DirectionConfidence.HIGH) Fire.HIDDEN else Fire.NORMAL))
+                    null -> if (approach.ahead) passes.arm(id) else passes.disarm(id)
+                }
+            } else if (approach.level == Level.FULL) {
+                if (road != null && passes.canUpgrade(id)) {
+                    fires.add(Firing(radar, approach, Fire.UPGRADE))
+                } else if (road != null || !(offRoad || recent)) {
+                    when {
+                        passes.firedOpposite(id) -> fires.add(Firing(radar, approach, Fire.NORMAL))
+                        passes.canUpgradePaced(id) -> fires.add(Firing(radar, approach, Fire.UPGRADE))
+                    }
+                }
             }
         }
-        histories = histories.filterKeys { it in seen }.toMutableMap()
+        histories.keys.retainAll(seen)
+        roadHistories.keys.retainAll(seen)
+        offRoadRuns.keys.retainAll(seen)
+        sinceRoadMatch.keys.retainAll(seen)
 
         // Pacing and the combined sentence (design 2.6): one voice per fix and per 8 s; the rest are shown.
         // An upgrade the pacing would demote waits for a later fix.
         fires.sortBy { it.approach.distanceMetres }
         var spoken: Pair<Radar, Approach>? = null
         var second: Double? = null
-        val fired = mutableListOf<Triple<Radar, Approach, Level>>()
-        for ((radar, approach, fire) in fires) {
-            var level = approach.level ?: Level.VISUAL
+        val fired = mutableListOf<Pair<Firing, Level>>()
+        for (firing in fires) {
+            val (radar, approach, fire) = firing
+            var level = if (fire == Fire.HELD || fire == Fire.HIDDEN) Level.VISUAL else approach.level ?: Level.VISUAL
             var paced = false
             var namedInTheSentence = false
             if (level == Level.FULL) {
                 val last = lastSpokenAt
-                if (approach.distanceMetres < Thresholds.noVoiceBelowM) {
+                if (!radar.hasStreetLines && approach.distanceMetres < Thresholds.noVoiceBelowM) {
                     level = Level.VISUAL
                 } else if (last != null && t.secondsSince(last) < Thresholds.pacingSeconds) {
                     level = Level.VISUAL
                     paced = true
                 } else if (spoken != null) {
                     level = Level.VISUAL
-                    if (second == null) {
+                    if (second == null && !radar.hasStreetLines) {
                         second = approach.distanceMetres
                         namedInTheSentence = true
                     } else {
@@ -239,38 +335,69 @@ class AlertEngine(
             when (fire) {
                 Fire.UPGRADE -> {
                     if (level != Level.FULL) {
-                        if (namedInTheSentence) passes.clearPaced(radar.id)
+                        if (namedInTheSentence) passes.clearPaced(radar.passId)
                         continue
                     }
-                    passes.upgrade(radar.id)
+                    passes.upgrade(radar.passId)
                 }
-                Fire.NORMAL -> passes.fire(radar.id, level, t, opposite = !approach.directionMatch, paced = paced)
+                Fire.HELD -> passes.fire(radar.passId, Level.VISUAL, t, held = true)
+                Fire.HIDDEN -> passes.fire(radar.passId, Level.VISUAL, t, hidden = true, opposite = true)
+                Fire.NORMAL -> passes.fire(radar.passId, level, t, opposite = !approach.directionMatch, paced = paced)
             }
-            passing[radar.id] = PassWatch(minDistance = approach.distanceMetres, lastDistance = approach.distanceMetres, opposite = !approach.directionMatch)
-            fired.add(Triple(radar, approach, level))
+            if (radar.hasStreetLines) {
+                streetMisses.remove(radar.passId)
+            } else {
+                passing[radar.id] = PassWatch(approach.distanceMetres, approach.distanceMetres, opposite = !approach.directionMatch)
+            }
+            fired.add(firing to level)
         }
         if (spoken != null) lastSpokenAt = t
-        for ((radar, approach, level) in fired) {
+        for ((firing, level) in fired) {
+            val (radar, approach, fire) = firing
             val opposite = !approach.directionMatch
             val content = radarContent(radar, DrivePhase.ALERT, approach.distanceMetres, median, opposite, t)
-            val draft = AlertEvent(kind = AlertEvent.Kind.Warn(level), radar = radar, distance = approach.distanceMetres, late = approach.late, crossTrackMetres = approach.crossTrackMetres, phrase = null, content = content)
-            val isSpoken = level == Level.FULL && spoken?.first?.id == radar.id
+                .copy(held = fire == Fire.HELD, hidden = fire == Fire.HIDDEN)
+            val draft = AlertEvent(kind = AlertEvent.Kind.Warn(level), radar = radar, distance = approach.distanceMetres, late = approach.late, crossTrackMetres = approach.crossTrackMetres, phrase = null, content = content,
+                notificationIds = passes.notificationIds(radar.passId))
+            val isSpoken = level == Level.FULL && spoken?.first?.passId == radar.passId
             events.add(draft.copy(phrase = if (isSpoken) Phrasing.make(draft, locale, second) else null))
         }
 
         // Passed (design 2.3): three increases of at least closingMinM after the minimum, the distance at least
         // max(passedMinRiseM, accuracy) above it, or under 30 m. GPS wander while stopped before the radar is no pass.
         for (id in passes.firedIds) {
-            val radar = store.radar(id) ?: continue
-            if (radar.isLine) continue
-            val distance = Geo.distance(fix.coordinate, radar.start)
+            val radar = store.passRadar(id, t) ?: continue
+            if (radar.isLine || fired.any { it.first.radar.passId == id }) continue
+            val distance = RadarStore.distance(fix.coordinate, radar)
+            if (radar.hasStreetLines) {
+                val active = radar.isAlertable(t)
+                if (active) {
+                    val away = distance > RoadApproach.lateralLimit(fix.horizontalAccuracy)
+                    val misses = if (away) (streetMisses[id] ?: 0) + 1 else 0
+                    streetMisses[id] = misses
+                    if (misses < Thresholds.passedFixes) continue
+                }
+                streetMisses.remove(id)
+                passes.markPassed(id, t)
+                if (passes.isHidden(id)) continue
+                if (active) lastPassed = radar to t
+                val content = if (active) radarContent(radar, DrivePhase.PASSED, distance, median, false, t)
+                    else DriveContent.watching(t, locale)
+                events.add(AlertEvent(AlertEvent.Kind.Passed, radar, distance, content = content,
+                    notificationIds = passes.notificationIds(id)))
+                continue
+            }
             var watch = passing[id]
             if (watch == null) {
                 passing[id] = PassWatch(minDistance = distance, lastDistance = distance, opposite = false)
                 continue
             }
-            if (fired.any { it.first.id == id }) continue
-            var passed = distance < Thresholds.passedBelowM
+            val road = matches[id]?.approach
+            var passed = road?.let { it.distanceMetres <= Thresholds.passedBelowM } ?: (distance < Thresholds.passedBelowM)
+            if (!passed && road != null) {
+                passing[id] = PassWatch(distance, distance, opposite = watch.opposite)
+                continue
+            }
             if (!passed) {
                 if (distance < watch.minDistance) {
                     watch = watch.copy(minDistance = distance, increases = 0)
@@ -287,6 +414,7 @@ class AlertEngine(
             if (passed) {
                 passes.markPassed(id, t)
                 passing.remove(id)
+                if (passes.isHidden(id)) continue
                 lastPassed = radar to t
                 val content = radarContent(radar, DrivePhase.PASSED, distance, median, false, t)
                 events.add(AlertEvent(kind = AlertEvent.Kind.Passed, radar = radar, distance = distance, late = false, crossTrackMetres = null, phrase = null, content = content))
@@ -295,7 +423,7 @@ class AlertEngine(
         val firedNow = passes.firedIds.toSet()
         passing = passing.filterKeys { it in firedNow }.toMutableMap()
 
-        current = buildSnapshot(fix, course, median, candidates, t)
+        current = buildSnapshot(fix, course, median, candidates, matches, t)
         return events
     }
 
@@ -311,6 +439,10 @@ class AlertEngine(
         passes.prune(t)
         histories = mutableMapOf()
         passing = mutableMapOf()
+        roadHistories.clear()
+        offRoadRuns.clear()
+        sinceRoadMatch.clear()
+        streetMisses.clear()
         speeds = mutableListOf()
         speedEstimator = SpeedEstimator()
         previousFix = null
@@ -374,11 +506,13 @@ class AlertEngine(
 
     /// The card, in this order: a full-fired point not yet passed, the 4 s passed card, an armed point ahead, the
     /// stretch the car is inside, the nearest candidate as "cerca", nothing.
-    private fun buildSnapshot(fix: Fix, course: Double?, median: Double?, candidates: List<Radar>, t: Instant): DriveSnapshot {
-        val visualIds = passes.ledger.entries.filter { it.passedAt == null && it.level == Level.VISUAL }.map { it.id }.toSet()
+    private fun buildSnapshot(fix: Fix, course: Double?, median: Double?, candidates: List<Radar>, matches: Map<String, RoadMatch>, t: Instant): DriveSnapshot {
+        fun distance(radar: Radar) = matches[radar.id]?.approach?.distanceMetres
+            ?: if (radar.hasStreetLines) RadarStore.distance(fix.coordinate, radar) else RadarStore.gateDistance(fix.coordinate, radar)
+        val visualIds = passes.ledger.entries.filter { it.passedAt == null && it.level == Level.VISUAL && !it.hidden }.map { it.id }.toSet()
         val visualRows = visualIds.mapNotNull { id ->
-            val radar = store.radar(id) ?: return@mapNotNull null
-            DriveSnapshot.VisualRow(radar, RadarStore.gateDistance(fix.coordinate, radar), passing[id]?.opposite ?: false)
+            val radar = store.passRadar(id, t) ?: return@mapNotNull null
+            DriveSnapshot.VisualRow(radar, distance(radar), passing[id]?.opposite ?: false)
         }.sortedBy { it.distanceMetres }
         val s = DriveSnapshot(
             speedMps = median,
@@ -390,21 +524,21 @@ class AlertEngine(
         )
 
         // Points only: a line's entry stays "fired" until its exit, and the stretch card below shows it.
-        val fullFired = passes.ledger.entries.filter { it.passedAt == null && it.level == Level.FULL }.mapNotNull { store.radar(it.id) }.filter { !it.isLine }
-        val nearestFired = fullFired.minByOrNull { Geo.distance(fix.coordinate, it.start) }
+        val fullFired = passes.ledger.entries.filter { it.passedAt == null && it.level == Level.FULL }.mapNotNull { store.passRadar(it.id, t) }.filter { !it.isLine }
+        val nearestFired = fullFired.minByOrNull(::distance)
         if (nearestFired != null) {
-            val d = Geo.distance(fix.coordinate, nearestFired.start)
+            val d = distance(nearestFired)
             return s.copy(next = nearestFired, distanceMetres = d, content = radarContent(nearestFired, DrivePhase.ALERT, d, median, false, t))
         }
         val passed = lastPassed
         if (passed != null && t.secondsSince(passed.second) < Thresholds.passedCardSeconds) {
             return s.copy(next = passed.first, content = radarContent(passed.first, DrivePhase.PASSED, null, median, false, t))
         }
-        val armed = candidates.filter { !it.isLine && passes.state(it.id, t) == PassTracker.State.Armed }
+        val armed = candidates.filter { !it.isLine && passes.state(it.passId, t) == PassTracker.State.Armed }
         // The card keeps the radar it already shows while that one stays armed, so a city does not flip it.
         val keep = armed.firstOrNull { it.id == current.next?.id } ?: armed.firstOrNull()
         if (keep != null) {
-            val d = Geo.distance(fix.coordinate, keep.start)
+            val d = distance(keep)
             return s.copy(next = keep, distanceMetres = d, content = radarContent(keep, DrivePhase.APPROACHING, d, median, false, t))
         }
         val state = stretches.inside
@@ -413,7 +547,7 @@ class AlertEngine(
         }
         val nearest = candidates.firstOrNull()
         if (nearest != null) {
-            val d = RadarStore.gateDistance(fix.coordinate, nearest)
+            val d = distance(nearest)
             val c = radarContent(nearest, DrivePhase.WATCHING, d, median, false, t).copy(subtitle = if (Phrasing.isEnglish(locale)) "nearby" else "cerca")
             return s.copy(next = nearest, distanceMetres = d, content = c)
         }

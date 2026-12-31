@@ -60,10 +60,12 @@ class RoadsTest {
         val stretch = """"s":{"line":"$reference","gates":{"start":[{"polyline":"$good","bearing":null}],"end":[]},"new":1},"""
         val roads = valid(file(499, extra = stretch))
         assertEquals(500, roads.count)
-        assertEquals(3, roads.line("s")!!.size)
+        assertEquals(3, roads.line("s")!!.vertices.size)
         assertSame(roads.line("s"), roads.line("s"), "decoded once: the map compares the lines it drew")
+        assertEquals(2, roads.gates("s")!!.start.single().vertices.size)
+        assertEquals(0, roads.gates("s")!!.end.size)
         assertNull(roads.approaches("s"))
-        assertEquals(2, roads.approaches("r0")!!.single().size)
+        assertEquals(2, roads.approaches("r0")!!.single().vertices.size)
         assertNull(roads.line("r0"))
         assertNull(roads.line("unknown"))
     }

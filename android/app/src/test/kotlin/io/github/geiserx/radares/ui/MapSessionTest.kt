@@ -16,6 +16,7 @@ import io.github.geiserx.radares.core.model.Fix
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
+import io.github.geiserx.radares.core.roads.Polyline as RoadLine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -72,7 +73,7 @@ class MapSessionTest {
 
     private val road = listOf(zaragoza, Coordinate(41.68, -0.95), Coordinate(41.7, -0.9))
 
-    private fun stretch(id: String, role: Role) = MapItem(radar(id, Kind.STRETCH, end = road.last()).copy(role = role), road)
+    private fun stretch(id: String, role: Role) = MapItem(radar(id, Kind.STRETCH, end = road.last()).copy(role = role), listOf(road))
 
     @Test
     fun aNewInstallShowsSpainAndTheFirstPositionTakesTheMapThere() {
@@ -279,7 +280,7 @@ class MapSessionTest {
     @Test
     fun everyLineHasRoundCapsAndJoinsAndTheHintsAreDashed() {
         val session = session()
-        val street = MapItem(radar("street", Kind.MOBILE_ANNOUNCED), road)
+        val street = MapItem(radar("street", Kind.MOBILE_ANNOUNCED), listOf(road))
         session.showRadars(listOf(stretch("s", Role.AVERAGE_SPEED_SECTION), stretch("c", Role.MOBILE_CORRIDOR), street), es)
         assertEquals(4, lines(session).size)
         lines(session).forEach {
@@ -287,6 +288,23 @@ class MapSessionTest {
             assertEquals(Paint.Join.ROUND, it.outlinePaint.strokeJoin)
         }
         assertEquals("the corridor and the street", 2, lines(session).count { it.outlinePaint.pathEffect != null && it.outlinePaint.alpha == 115 })
+    }
+
+    @Test
+    fun disjointStreetPartsHaveSeparateStrokesAndOneMarker() {
+        val session = session()
+        val short = listOf(Coordinate(41.6, -0.8), Coordinate(41.601, -0.8))
+        val parts = listOf(short, road)
+        val street = radar("street", Kind.MOBILE_ANNOUNCED).copy(
+            street = "one", streetLines = parts.map(::RoadLine),
+        )
+        session.showRadars(listOf(MapItem(street, parts)), es)
+        assertEquals(parts, lines(session).map { it.actualPoints.map { p -> Coordinate(p.latitude, p.longitude) } })
+        val midpoint = street.streetLines.last().let { it.coordinate(it.length / 2) }
+        assertEquals(midpoint.latitude, markers(session).single().position.latitude, 1e-9)
+        assertEquals(midpoint.longitude, markers(session).single().position.longitude, 1e-9)
+        session.showRadars(emptyList(), es)
+        assertTrue(lines(session).isEmpty())
     }
 
     @Test

@@ -6,6 +6,7 @@
 package io.github.geiserx.radares.core.model
 
 import io.github.geiserx.radares.core.InstantSerializer
+import io.github.geiserx.radares.core.roads.Polyline
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.UseSerializers
@@ -32,6 +33,9 @@ enum class Kind(val raw: String) {
 @Serializable
 enum class Role { @SerialName("point") POINT, @SerialName("mobileCorridor") MOBILE_CORRIDOR, @SerialName("averageSpeedSection") AVERAGE_SPEED_SECTION }
 
+@Serializable
+enum class DirectionConfidence { @SerialName("high") HIGH, @SerialName("low") LOW }
+
 /// One alertable thing from the feed, normalised.
 @Serializable
 data class Radar(
@@ -54,7 +58,7 @@ data class Radar(
     /// Speed limit in km/h; null when the feed has none.
     val maxspeed: Int? = null,
     /// Degrees 0..<360, heading of the monitored traffic: the feed's travel bearing, else the OSM `direction`; null when
-    /// unknown. Demotes, never hides.
+    /// unknown. Only a high-confidence travel bearing can hide the opposite flow.
     val bearing: Double? = null,
     /// `direction == "both"`.
     val bidirectional: Boolean = false,
@@ -75,9 +79,16 @@ data class Radar(
     val geometryIsChord: Boolean? = null,
     /// SPEC 1 optional future field `section_of`. Decoded only.
     val sectionOf: String? = null,
+    val directionConfidence: DirectionConfidence? = null,
+    val street: String? = null,
+    val streetLines: List<Polyline> = emptyList(),
 ) {
     /// True for lines (stretches); the two gates are `start` and `end`.
-    val isLine: Boolean get() = end != null
+    val isLine: Boolean get() = kind == Kind.STRETCH && end != null
+    val hasStreetLines: Boolean get() = kind == Kind.MOBILE_ANNOUNCED && streetLines.isNotEmpty()
+
+    // A replacement feed may choose a different first circle of the same street.
+    val passId: String get() = if (hasStreetLines && street != null) "street:$street" else id
 
     /// Length used for speech and the remaining estimate: the road length when the feed has km markers, else the chord.
     val lengthMetres: Double? get() = roadMetres ?: chordMetres

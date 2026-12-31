@@ -59,7 +59,8 @@ public final class AlertDispatcher {
     private let voice = SerialTaskQueue()
     /// Longer than the announcer's own deadlines together: this one only guards the queue.
     private let voiceDeadline: Duration
-    /// The notification on screen per radar id, so a late voice failure never brings back a warning already passed.
+    /// The notification on screen per `Radar.passId`, so a late voice failure never brings back a warning already passed.
+    /// The circles of one announced street share the id: a new feed may make another circle stand for the street.
     private var onScreen: [String: String] = [:]
     /// The last use of the notifications: posts and removals run one at a time, in the order they were asked for.
     private var lastNotificationUse: Task<Void, Never>?
@@ -85,7 +86,7 @@ public final class AlertDispatcher {
             // The level the core meant: a paced entry carries no sentence and is a visual row, like a paced point.
             await alert(event, level: event.phrase == nil ? .visual : .full, fix: fix)
         case .passed:
-            if let id = event.radar?.id {
+            if let id = event.radar?.passId {
                 onScreen[id] = nil
                 await useNotifications { await $0.removeRadarNotifications(except: nil, radarID: id) }
             }
@@ -134,7 +135,7 @@ public final class AlertDispatcher {
         let text = Self.notificationPhrase(for: event, level: level, locale: .autoupdatingCurrent)
         let id = notificationID(for: event)
         let silent = Self.isSilent(level: level)
-        if let radarID = event.radar?.id, text != nil {
+        if let radarID = event.radar?.passId, text != nil {
             // A sounded post clears the other radars' rows (`Notifier.removedBeforePosting`).
             if !silent { onScreen = [:] }
             onScreen[radarID] = id
@@ -159,7 +160,7 @@ public final class AlertDispatcher {
 
     /// The voice did not come: the same notification again, with the default sound, while its radar is still ahead.
     private func soundInstead(_ phrase: Phrase?, id: String, for event: AlertEvent) async {
-        guard let phrase, let radarID = event.radar?.id else { return }
+        guard let phrase, let radarID = event.radar?.passId else { return }
         await useNotifications { [weak self] notifier in
             // Asked when its turn comes: the radar may have been passed while an earlier post was on its way.
             guard let self, onScreen[radarID] == id else { return }
@@ -235,12 +236,12 @@ public final class AlertDispatcher {
         return Phrase(spoken: "", title: opposite ? made.title + suffix : made.title, body: made.body)
     }
 
-    /// `<radarId>#<passSeq>`: unique per pass, so a later pass of the same radar is a new notification.
+    /// `<passId>#<passSeq>`: unique per pass, so a later pass of the same radar is a new notification.
     private func notificationID(for event: AlertEvent) -> String {
         let defaults = UserDefaults.standard
         let seq = defaults.integer(forKey: Self.passSeqKey) + 1
         defaults.set(seq, forKey: Self.passSeqKey)
-        return "\(event.radar?.id ?? "radar")#\(seq)"
+        return "\(event.radar?.passId ?? "radar")#\(seq)"
     }
 }
 

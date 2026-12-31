@@ -3,7 +3,7 @@
 // The decoded feed in memory: a linear scan with a precomputed bounding box per radar (design 5.4).
 // `candidates` applies the alertable rules: active, not reported, mobile_announced valid on the Madrid day of `at`.
 // A line is a candidate by its nearer gate or by its chord, so a car between the gates sees the stretch (design 2.5).
-// No spatial index: 4,500 boxes compare in microseconds; revisit at Thresholds.spatialIndexRevisitFeatures.
+// A multipart street is indexed once, independently of the locations of its legacy circles.
 
 package io.github.geiserx.radares.core.feed
 
@@ -11,6 +11,8 @@ import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
+import io.github.geiserx.radares.core.roads.LineIndex
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import java.time.Instant
 import kotlin.math.PI
 import kotlin.math.cos
@@ -19,6 +21,16 @@ import kotlin.math.min
 
 class RadarStore(radars: List<Radar>) {
     val all: List<Radar> = radars.toList()
+
+    private val streets = all.filter { it.hasStreetLines }.groupBy { it.passId }
+    private val streetIndex = LineIndex(streets.mapValues { it.value.first().streetLines })
+
+    internal fun streetMembers(passId: String): List<Radar> = streets[passId].orEmpty()
+
+    internal fun passRadar(id: String, at: Instant): Radar? {
+        val street = streets[id] ?: return radar(id)
+        return street.firstOrNull { it.isAlertable(at) } ?: street.first()
+    }
 
     /// One box per radar, same order as `all`: minLat, maxLat, minLon, maxLon in degrees.
     private val minLat = DoubleArray(all.size)
@@ -45,9 +57,9 @@ class RadarStore(radars: List<Radar>) {
 
     val countsByKind: Map<Kind, Int> get() = all.groupingBy { it.kind }.eachCount()
 
-    /// Alertable radars within `metres` of `near` (the point; for a line, the nearer gate or the chord between them)
-    /// on the Europe/Madrid calendar day of `at`. Order: nearest first.
-    fun candidates(near: Coordinate, metres: Double, at: Instant): List<Radar> {
+    /// Active radars on the Madrid day of `at`, nearest first. Supplying roads ranks stretches by
+    /// the actual road for the idle map. The engine also needs gate candidates on unmatched approaches.
+    fun candidates(near: Coordinate, metres: Double, at: Instant, roads: RoadGeometry? = null): List<Radar> {
         val dLat = metres / 111_320
         val cosLat = max(0.01, cos(near.latitude * PI / 180))
         val dLon = metres / (111_320 * cosLat)
@@ -59,9 +71,23 @@ class RadarStore(radars: List<Radar>) {
         for (i in all.indices) {
             if (maxLat[i] < loLat || minLat[i] > hiLat || maxLon[i] < loLon || minLon[i] > hiLon) continue
             val r = all[i]
+            if (r.hasStreetLines || (r.isLine && roads?.line(r.id) != null)) continue
             val d = distance(near, r)
             if (!(d <= metres) || !r.isAlertable(at)) continue
             found.add(d to r)
+        }
+        for (id in streetIndex.candidates(near, metres)) {
+            val radar = streets.getValue(id).firstOrNull { it.isAlertable(at) } ?: continue
+            val d = distance(near, radar)
+            if (d <= metres) found.add(d to radar)
+        }
+        if (roads != null) {
+            for (id in roads.lineCandidates(near, metres)) {
+                val radar = radar(id) ?: continue
+                if (!radar.isLine || !radar.isAlertable(at)) continue
+                val d = distance(near, radar, roads)
+                if (d <= metres) found.add(d to radar)
+            }
         }
         found.sortBy { it.first }
         return found.map { it.second }
@@ -75,12 +101,16 @@ class RadarStore(radars: List<Radar>) {
         /// Metres from `point` to the nearer gate of `radar`.
         fun gateDistance(point: Coordinate, radar: Radar): Double {
             val d = Geo.distance(point, radar.start)
+            if (!radar.isLine) return d
             val end = radar.end ?: return d
             return min(d, Geo.distance(point, end))
         }
 
-        /// Metres from `point` to the nearest part of `radar`: the point, or for a line the nearer gate or the chord.
-        fun distance(point: Coordinate, radar: Radar): Double {
+        /// Distance to the nearest street part, stretch road (or chord), or point.
+        fun distance(point: Coordinate, radar: Radar, roads: RoadGeometry? = null): Double {
+            if (radar.hasStreetLines) return radar.streetLines.minOf { it.distance(point) }
+            if (!radar.isLine) return Geo.distance(point, radar.start)
+            roads?.line(radar.id)?.let { return it.distance(point) }
             val end = radar.end ?: return Geo.distance(point, radar.start)
             return Geo.distanceToChord(point, radar.start, end)
         }

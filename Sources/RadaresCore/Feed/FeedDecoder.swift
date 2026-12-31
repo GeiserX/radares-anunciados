@@ -49,9 +49,23 @@ public enum FeedDecoder {
             }
             kept.append(point)
         }
+        // Propagate street polylines across all circles sharing the same street ID, so any circle or lookup carries them.
+        var streetLinesByStreet: [String: [Polyline]] = [:]
+        for point in kept where point.kind == .mobileAnnounced && !point.streetLines.isEmpty {
+            if let street = point.street, streetLinesByStreet[street] == nil {
+                streetLinesByStreet[street] = point.streetLines
+            }
+        }
         var result: [Radar] = []
         result.reserveCapacity(kept.count + lines.count)
-        result.append(contentsOf: kept)
+        for point in kept {
+            if point.kind == .mobileAnnounced, point.streetLines.isEmpty,
+               let street = point.street, let shared = streetLinesByStreet[street] {
+                result.append(point.with(streetLines: shared))
+            } else {
+                result.append(point)
+            }
+        }
         for (i, line) in lines.enumerated() {
             if let limit = limitFromSection[i] {
                 result.append(line.with(maxspeed: limit))
@@ -107,6 +121,15 @@ public enum FeedDecoder {
         }
         var roadMetres: Double?
         if let from = props.kmFrom, let to = props.kmTo { roadMetres = abs(to - from) * 1000 }
+        let street: String?
+        let streetLines: [Polyline]
+        if kind == .mobileAnnounced && end == nil {
+            street = props.street.flatMap { $0.isEmpty ? nil : $0 }
+            streetLines = props.lines?.compactMap { Polyline(encoded: $0) } ?? []
+        } else {
+            street = nil
+            streetLines = []
+        }
 
         return Radar(
             id: id,
@@ -131,7 +154,9 @@ public enum FeedDecoder {
             source: source,
             attribution: props.attribution ?? "",
             url: props.url.flatMap(URL.init(string:)),
-            province: props.province
+            province: props.province,
+            street: street,
+            streetLines: streetLines
         )
     }
 
@@ -178,7 +203,18 @@ extension Radar {
             id: id, kind: kind, role: role, start: start, end: end, chordMetres: chordMetres, roadMetres: roadMetres,
             name: name, road: road, kmFrom: kmFrom, kmTo: kmTo, maxspeed: maxspeed, bearing: bearing,
             bidirectional: bidirectional, directionConfidence: directionConfidence, directionText: directionText, validFrom: validFrom, validTo: validTo,
-            active: active, source: source, attribution: attribution, url: url, province: province
+            active: active, source: source, attribution: attribution, url: url, province: province,
+            street: street, streetLines: streetLines
+        )
+    }
+
+    func with(streetLines: [Polyline]) -> Radar {
+        Radar(
+            id: id, kind: kind, role: role, start: start, end: end, chordMetres: chordMetres, roadMetres: roadMetres,
+            name: name, road: road, kmFrom: kmFrom, kmTo: kmTo, maxspeed: maxspeed, bearing: bearing,
+            bidirectional: bidirectional, directionConfidence: directionConfidence, directionText: directionText, validFrom: validFrom, validTo: validTo,
+            active: active, source: source, attribution: attribution, url: url, province: province,
+            street: street, streetLines: streetLines
         )
     }
 

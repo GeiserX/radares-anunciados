@@ -94,6 +94,38 @@ public struct PassTracker: Sendable {
         ledger.upsert(entry)
     }
 
+    /// A radar that fired as `id` is part of an announced street now, whose passes go by `key`: its entry moves there, so
+    /// the street does not repeat the warning. `closed` ends an open pass on the way. A fire the driver never heard and
+    /// still had coming (held, paced, or for the opposite flow) is dropped instead: the street warns on its own.
+    /// Of several circles of one street, the open pass stays, else the newest.
+    public mutating func move(_ id: String, to key: String, closed: Bool, now: Date) {
+        armed.remove(id)
+        guard var entry = ledger.entry(for: id) else { return }
+        ledger.remove(id: id)
+        guard entry.held != true, entry.paced != true, entry.opposite != true, !entry.cooldownOver(now: now) else { return }
+        entry.id = key
+        if closed, entry.passedAt == nil { entry.passedAt = now }
+        if let known = ledger.entry(for: key), !known.cooldownOver(now: now) {
+            guard known.passedAt != nil, entry.passedAt == nil || entry.firedAt > known.firedAt else { return }
+        }
+        ledger.upsert(entry)
+    }
+
+    /// The reverse of `move`: circles of the street `key` go by their own ids again, each with a closed copy of its entry.
+    /// As in `move`, a fire the driver never heard is not copied: a circle warns on its own. The street's entry goes
+    /// unless the feed still has the street (`keepingKey`): nothing would measure how far the car is from it any more.
+    public mutating func split(_ key: String, to ids: [String], keepingKey: Bool, now: Date) {
+        guard var entry = ledger.entry(for: key) else { return }
+        if !keepingKey { ledger.remove(id: key) }
+        guard entry.held != true, entry.paced != true, entry.opposite != true, !entry.cooldownOver(now: now) else { return }
+        entry.passedAt = entry.passedAt ?? now
+        for id in ids where ledger.entry(for: id)?.cooldownOver(now: now) ?? true {
+            armed.remove(id)
+            entry.id = id
+            ledger.upsert(entry)
+        }
+    }
+
     /// True when the radar fired hidden on this pass.
     public func isHidden(_ id: String) -> Bool {
         ledger.entry(for: id)?.hidden == true

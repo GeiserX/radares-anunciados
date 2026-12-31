@@ -17,6 +17,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // Unit tests host the app process only to load symbols; launching location/feed/notification background tasks
+        // during XCTest contends with tests on the cooperative pool and mutates shared singletons concurrently.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            FileStore.shared.prepareFolder()
+            return true
+        }
+
         // The one rule for "is this a background wake", applied here and in the coordinator: `applicationState`
         // reads `.background` inside didFinishLaunching on every launch, a user's included, so it decides nothing.
         // A launch is a background wake for sure when iOS passed the location launch key. Without it nothing is ruled

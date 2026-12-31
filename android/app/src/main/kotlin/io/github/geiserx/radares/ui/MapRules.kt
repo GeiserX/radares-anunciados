@@ -19,6 +19,7 @@ import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
 import io.github.geiserx.radares.core.phrasing.Phrasing
 import io.github.geiserx.radares.core.roads.Polyline
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.drive.LocationAccess
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -46,19 +47,18 @@ private const val CELLS = 14
 /** Zoomed out further than this the corridors' lines cover the map: only their markers stay. */
 const val CORRIDOR_LINE_ZOOM = 10.5
 
-/**
- * One radar to draw, and the points of its line: the road under a stretch, or every point of an announced street that
- * the feed publishes as several radars (`radar` is then the middle one). A stretch whose road is not known has no line:
- * the feed gives its two ends, and a straight line between them crosses fields and not the road.
- */
-data class MapItem(val radar: Radar, val line: List<Coordinate>? = null) {
-    val isStreet: Boolean get() = line != null && radar.end == null
+/** Each part is a separate stroke. A stretch without a known road has only a marker. */
+data class MapItem(val radar: Radar, val lines: List<List<Coordinate>> = emptyList()) {
+    val isStreet: Boolean get() = lines.isNotEmpty() && radar.kind == Kind.MOBILE_ANNOUNCED
+    val isCorridor: Boolean get() = lines.isNotEmpty() && radar.role == Role.MOBILE_CORRIDOR
 
-    /** Kilometres of road where a mobile radar may stand anywhere, not a camera at each end. */
-    val isCorridor: Boolean get() = line != null && radar.end != null && radar.role == Role.MOBILE_CORRIDOR
-
-    /** Where the marker stands: a corridor has no start that matters, so halfway along its road. */
-    val at: Coordinate by lazy { if (isCorridor) Polyline.midpoint(line!!) else radar.start }
+    val at: Coordinate by lazy {
+        when {
+            isStreet && radar.hasStreetLines -> radar.streetLines.maxBy { it.length }.let { it.coordinate(it.length / 2) }
+            isCorridor -> Polyline.midpoint(lines.single())
+            else -> radar.start
+        }
+    }
 }
 
 /** How an item's line is drawn. `dashDp` is the drawn and the empty length; `ends`: a dark casing and a dot at the far end. */
@@ -66,20 +66,32 @@ data class LineStyle(val color: Int, val alpha: Int, val widthDp: Float, val das
 
 /** Null without a line. The section between two cameras stands out; where a radar only may be is a hint. */
 fun lineStyle(item: MapItem): LineStyle? = when {
-    item.line == null -> null
+    item.lines.isEmpty() -> null
     item.isStreet -> LineStyle(0xFF0A84FF.toInt(), alpha = 115, widthDp = 2.5f, dashDp = listOf(4f, 6f))
     item.isCorridor -> LineStyle(0xFFFF9F0A.toInt(), alpha = 115, widthDp = 2.5f, dashDp = listOf(10f, 6f))
     else -> LineStyle(0xFFFF9F0A.toInt(), alpha = 217, widthDp = 3.5f, ends = true)
 }
 
-/**
- * The announced streets among `radars` that the feed publishes as several points: same source, name and first day, each
- * point within Thresholds.announcedStreetLinkM of another. Keyed by the id of every point: the middle one carries the
- * line, the others null. Display only; the store and the engine keep every point.
- */
-private fun announcedStreets(radars: List<Radar>): Map<String, List<Coordinate>?> {
-    val result = HashMap<String, List<Coordinate>?>()
-    radars.filter { it.kind == Kind.MOBILE_ANNOUNCED && it.end == null }
+/** Group before clipping to the viewport so panning never shifts a street marker. */
+private fun announcedStreets(radars: List<Radar>): Map<String, MapItem?> {
+    val result = HashMap<String, MapItem?>()
+    fun add(street: List<Radar>) {
+        val exact = street.firstOrNull { it.hasStreetLines }
+        if (street.size == 1 && exact == null) return
+        street.forEach { result[it.id] = null }
+        if (exact != null) {
+            result[exact.id] = MapItem(exact, exact.streetLines.map { it.vertices })
+        } else {
+            val centre = Coordinate(street.map { it.start.latitude }.average(), street.map { it.start.longitude }.average())
+            val middle = street.minBy { Geo.distance(it.start, centre) }
+            result[middle.id] = MapItem(middle, listOf(inOrder(street.map { it.start }, centre)))
+        }
+    }
+
+    val announced = radars.filter { it.kind == Kind.MOBILE_ANNOUNCED }
+    announced.filter { it.street != null }.groupBy { it.street }.values.forEach(::add)
+    announced.filter { it.street == null && it.hasStreetLines }.forEach { add(listOf(it)) }
+    announced.filter { it.street == null && !it.hasStreetLines }
         .groupBy { Triple(it.source, it.name, it.validFrom) }.values
         .filter { it.size > 1 }
         .forEach { points ->
@@ -94,11 +106,7 @@ private fun announcedStreets(radars: List<Radar>): Map<String, List<Coordinate>?
                     rest.clear()
                     rest += far
                 }
-                if (street.size == 1) continue
-                val centre = Coordinate(street.map { it.start.latitude }.average(), street.map { it.start.longitude }.average())
-                val middle = street.minBy { Geo.distance(it.start, centre) }
-                street.forEach { result[it.id] = null }
-                result[middle.id] = inOrder(street.map { it.start }, centre)
+                add(street)
             }
         }
     return result
@@ -124,11 +132,14 @@ fun visibleItems(store: RadarStore, box: MapBox, now: Instant, roadLine: (String
     val shown = store.all.filter { it.isAlertable(now) || (it.active && it.kind == Kind.REPORTED) }
     val streets = announcedStreets(shown)
     val inside = shown.mapNotNull { r ->
-        val item = if (r.id in streets) MapItem(r, streets[r.id] ?: return@mapNotNull null) else MapItem(r, r.end?.let { roadLine(r.id) })
-        val points = item.line ?: listOf(r.start)
+        val item = if (r.id in streets) streets[r.id] ?: return@mapNotNull null
+            else MapItem(r, if (r.isLine) listOfNotNull(roadLine(r.id)) else emptyList())
         item.takeIf {
-            points.maxOf { it.latitude } >= box.south && points.minOf { it.latitude } <= box.north &&
-                points.maxOf { it.longitude } >= box.west && points.minOf { it.longitude } <= box.east
+            if (item.lines.isEmpty()) r.start.latitude in box.south..box.north && r.start.longitude in box.west..box.east
+            else item.lines.any { points ->
+                points.maxOf { it.latitude } >= box.south && points.minOf { it.latitude } <= box.north &&
+                    points.maxOf { it.longitude } >= box.west && points.minOf { it.longitude } <= box.east
+            }
         }
     }
     if (inside.size <= MAX_MARKERS) return inside
@@ -181,7 +192,7 @@ const val LOCATING_TIMEOUT_MILLIS = 20_000L
  */
 fun mapCard(
     access: LocationAccess, drive: DriveSnapshot?, me: Coordinate?, store: RadarStore?, now: Instant, locale: Locale,
-    lastKnown: Coordinate? = null, locatingTimedOut: Boolean = false,
+    lastKnown: Coordinate? = null, locatingTimedOut: Boolean = false, roads: RoadGeometry? = null,
 ): MapCard {
     val content = drive?.content
     if (content != null && (content.phase != DrivePhase.WATCHING || content.distanceMetres != null)) return MapCard.Drive(content)
@@ -189,7 +200,7 @@ fun mapCard(
     if (access == LocationAccess.SERVICES_OFF) return MapCard.LocationOff
     val around = me ?: lastKnown ?: return if (locatingTimedOut) MapCard.NoSignal else MapCard.Locating
     if (store == null) return MapCard.LoadingRadars
-    val nearest = store.candidates(around, Thresholds.mapRadiusM, now).firstOrNull()
+    val nearest = store.candidates(around, Thresholds.mapRadiusM, now, roads).firstOrNull()
         ?: return MapCard.NoneNearby(driving = drive != null, lastKnown = me == null)
     return MapCard.Nearest(
         DriveContent(
@@ -197,7 +208,7 @@ fun mapCard(
             kindSymbol = "",
             title = Phrasing.kindTitle(nearest, locale),
             subtitle = Phrasing.subtitle(nearest, locale),
-            distanceMetres = (RadarStore.distance(around, nearest) / 10).roundToInt() * 10,
+            distanceMetres = (RadarStore.distance(around, nearest, roads) / 10).roundToInt() * 10,
             limit = nearest.maxspeed,
             updatedAt = now,
         ),
