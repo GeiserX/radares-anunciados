@@ -70,9 +70,13 @@ public struct GeoJSONProperties: Decodable, Sendable {
     public let km: Double?
     /// "positive", "negative" or "both": the publisher's direction along the km markers, verbatim.
     public let kmDirection: String?
+    /// Stable ID shared by all circles of one announced street (e.g. "murcia-2026-12-21-calle-mayor").
+    public let street: String?
+    /// Precision-5 Google encoded road polylines attached to an announced street.
+    public let lines: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, source, active, maxspeed, direction, province, url, attribution, road, bearing, km
+        case kind, name, source, active, maxspeed, direction, province, url, attribution, road, bearing, km, street, lines
         case validFrom = "valid_from"
         case validTo = "valid_to"
         case kmFrom = "km_from"

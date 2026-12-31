@@ -29,6 +29,8 @@ public final class AlertEngine {
     private var histories: [String: [Double]] = [:]
     /// Fired points not yet passed: the minimum seen and the run of increases after it.
     private var passing: [String: PassWatch] = [:]
+    /// Fired announced streets with `streetLines`: consecutive fixes outside the lateral tolerance of every street part.
+    private var streetOffRuns: [String: Int] = [:]
     /// Per point with approaches: the last matched fix along its road; dropped on a fix that does not match.
     private var roadHistories: [String: RoadHistory] = [:]
     /// Per point with approaches: consecutive accurate fixes farther than Thresholds.roadOffLateralM from all of them.
@@ -106,11 +108,12 @@ public final class AlertEngine {
         roadHistories = [:]
         let t = recentFixes.last?.timestamp ?? now()
         var events: [AlertEvent] = []
-        for id in passes.firedIds where store.radar(id: id) == nil && stretches.inside?.radar.id != id {
+        for id in passes.firedIds where store.radar(forPassKey: id) == nil && stretches.inside?.radar.id != id {
             passes.markPassed(id, now: t)
             passing.removeValue(forKey: id)
+            streetOffRuns.removeValue(forKey: id)
             // A hidden fire posted nothing, as in a pass.
-            guard !passes.isHidden(id), let radar = old.radar(id: id) else { continue }
+            guard !passes.isHidden(id), let radar = old.radar(forPassKey: id) else { continue }
             events.append(AlertEvent(kind: .passed, radar: radar, content: .watching(at: t, locale: locale)))
         }
         return events
@@ -146,8 +149,11 @@ public final class AlertEngine {
 
         // The 2 km half of the cooldown: how far the car has been from every fired radar.
         for entry in passes.ledger.entries where entry.farthestMetres < Thresholds.cooldownM {
-            if let radar = store.radar(id: entry.id) {
-                passes.observe(entry.id, distance: RadarStore.gateDistance(from: fix.coordinate, to: radar))
+            if let radar = store.radar(forPassKey: entry.id) {
+                let d = !radar.streetLines.isEmpty
+                    ? RadarStore.distance(from: fix.coordinate, to: radar)
+                    : RadarStore.gateDistance(from: fix.coordinate, to: radar)
+                passes.observe(entry.id, distance: d)
             }
         }
 
@@ -186,8 +192,39 @@ public final class AlertEngine {
         // car is clearly off that road.
         var fires: [(Radar, Approach, Fire)] = []
         var seen = Set<String>()
+        var seenStreetKeys = Set<String>()
         var roadMatches: [String: RoadMatch] = [:]
         for radar in candidates where !radar.isLine {
+            if !radar.streetLines.isEmpty {
+                let key = Self.passKey(for: radar)
+                guard seenStreetKeys.insert(key).inserted else { continue }
+                let canonical = radar.street.flatMap { store.streetRadar(for: $0) } ?? radar
+                guard let course else { continue }
+                if let match = RoadApproach.match(
+                    canonical.streetLines,
+                    at: fix.coordinate,
+                    course: course,
+                    accuracy: fix.horizontalAccuracy,
+                    forward: true,
+                    backward: true
+                ) {
+                    let approach = Approach(
+                        ahead: true,
+                        closing: true,
+                        inRange: true,
+                        directionMatch: true,
+                        late: false,
+                        distanceMetres: match.projection.lateralMetres,
+                        crossTrackMetres: match.projection.lateralMetres
+                    )
+                    if passes.canFire(key, now: t) {
+                        fires.append((canonical, approach, .normal))
+                    } else if passes.canUpgradePaced(key) {
+                        fires.append((canonical, approach, .upgrade))
+                    }
+                }
+                continue
+            }
             seen.insert(radar.id)
             let previous = histories[radar.id] ?? []
             let distance = Geo.distance(fix.coordinate, radar.start)
@@ -275,14 +312,16 @@ public final class AlertEngine {
         // Pacing and the combined sentence (design 2.6): one voice per fix and per 8 s; the rest are shown. Held and
         // hidden fires are never spoken; an upgrade the pacing would demote waits for a later fix.
         fires.sort { $0.1.distanceMetres < $1.1.distanceMetres }
-        var spoken: (Radar, Approach)? = nil
+        var spoken: (String, Approach)? = nil
         var second: Double? = nil
         var fired: [(Radar, Approach, Level, Fire)] = []
         for (radar, approach, kind) in fires {
+            let key = Self.passKey(for: radar)
+            let isStreetLine = !radar.streetLines.isEmpty
             var level = kind == .held || kind == .hidden ? .visual : (approach.level ?? .visual)
             var paced = false, namedInTheSentence = false
             if level == .full {
-                if approach.distanceMetres < Thresholds.noVoiceBelowM {
+                if !isStreetLine && approach.distanceMetres < Thresholds.noVoiceBelowM {
                     level = .visual
                 } else if let last = lastSpokenAt, t.timeIntervalSince(last) < Thresholds.pacingSeconds {
                     level = .visual
@@ -296,34 +335,39 @@ public final class AlertEngine {
                         paced = true
                     }
                 } else {
-                    spoken = (radar, approach)
+                    spoken = (key, approach)
                 }
             }
             switch kind {
             case .upgrade:
                 guard level == .full else {
-                    if namedInTheSentence { passes.clearPaced(radar.id) }
+                    if namedInTheSentence { passes.clearPaced(key) }
                     continue
                 }
-                passes.upgrade(radar.id)
+                passes.upgrade(key)
             case .held:
-                passes.fire(radar.id, level: .visual, held: true, now: t)
+                passes.fire(key, level: .visual, held: true, now: t)
             case .hidden:
-                passes.fire(radar.id, level: .visual, hidden: true, opposite: true, now: t)
+                passes.fire(key, level: .visual, hidden: true, opposite: true, now: t)
             case .normal:
-                passes.fire(radar.id, level: level, opposite: !approach.directionMatch, paced: paced, now: t)
+                passes.fire(key, level: level, opposite: !approach.directionMatch, paced: paced, now: t)
             }
-            passing[radar.id] = PassWatch(minDistance: approach.distanceMetres, lastDistance: approach.distanceMetres, opposite: !approach.directionMatch)
+            if isStreetLine {
+                streetOffRuns[key] = 0
+            } else {
+                passing[key] = PassWatch(minDistance: approach.distanceMetres, lastDistance: approach.distanceMetres, opposite: !approach.directionMatch)
+            }
             fired.append((radar, approach, level, kind))
         }
         if spoken != nil { lastSpokenAt = t }
         for (radar, approach, level, kind) in fired {
+            let key = Self.passKey(for: radar)
             let opposite = !approach.directionMatch
             var content = radarContent(radar, phase: .alert, distance: approach.distanceMetres, median: median, opposite: opposite, at: t)
             content.held = kind == .held
             content.hidden = kind == .hidden
             let draft = AlertEvent(kind: .warn(level), radar: radar, distance: approach.distanceMetres, late: approach.late, crossTrackMetres: approach.crossTrackMetres, phrase: nil, content: content)
-            let isSpoken = level == .full && spoken?.0.id == radar.id
+            let isSpoken = level == .full && spoken?.0 == key
             events.append(withPhrase(draft, phrase: isSpoken ? Phrasing.make(draft, locale: locale, alsoAt: second) : nil))
         }
 
@@ -331,10 +375,34 @@ public final class AlertEngine {
         // max(passedMinRiseM, accuracy) above it, or under 30 m. GPS wander while stopped before the radar is no pass.
         // While the fix matches the radar's road, only the along-road position decides: passed within passedBelowM of
         // the radar's end of the approach, never by a rising straight-line distance (a hairpin rises and falls).
+        // For announced streets with `streetLines`, clear after Thresholds.passedFixes consecutive fixes outside the
+        // lateral match tolerance of all street parts.
         // A hidden fire passes silently.
-        let firedThisFix = Set(fired.map(\.0.id))
+        let firedThisFix = Set(fired.map { Self.passKey(for: $0.0) })
         for id in passes.firedIds {
-            guard let radar = store.radar(id: id), !radar.isLine else { continue }
+            guard let radar = store.radar(forPassKey: id), !radar.isLine else { continue }
+            if !radar.streetLines.isEmpty {
+                if firedThisFix.contains(id) {
+                    streetOffRuns[id] = 0
+                    continue
+                }
+                let lateral = RoadApproach.minLateral(radar.streetLines, at: fix.coordinate)
+                let limit = RoadApproach.lateralLimit(accuracy: fix.horizontalAccuracy)
+                if lateral > limit {
+                    let run = (streetOffRuns[id] ?? 0) + 1
+                    streetOffRuns[id] = run
+                    if run >= Thresholds.passedFixes {
+                        passes.markPassed(id, now: t)
+                        streetOffRuns.removeValue(forKey: id)
+                        lastPassed = (radar, t)
+                        let content = radarContent(radar, phase: .passed, distance: lateral, median: median, opposite: false, at: t)
+                        events.append(AlertEvent(kind: .passed, radar: radar, distance: lateral, late: false, crossTrackMetres: nil, phrase: nil, content: content))
+                    }
+                } else {
+                    streetOffRuns[id] = 0
+                }
+                continue
+            }
             let distance = Geo.distance(fix.coordinate, radar.start)
             guard var watch = passing[id] else {
                 passing[id] = PassWatch(minDistance: distance, lastDistance: distance, opposite: false)
@@ -379,6 +447,7 @@ public final class AlertEngine {
         }
         let firedNow = Set(passes.firedIds)
         passing = passing.filter { firedNow.contains($0.key) }
+        streetOffRuns = streetOffRuns.filter { firedNow.contains($0.key) }
 
         current = buildSnapshot(fix: fix, course: course, median: median, candidates: candidates, roadMatches: roadMatches, at: t)
         return events
@@ -395,6 +464,7 @@ public final class AlertEngine {
         passes.prune(now: t)
         histories = [:]
         passing = [:]
+        streetOffRuns = [:]
         roadHistories = [:]
         offRoadRuns = [:]
         sinceRoadMatch = [:]
@@ -491,7 +561,15 @@ public final class AlertEngine {
     /// stretch the car is inside, the nearest candidate as "cerca", nothing.
     /// The card's distance to a point: along its road while this fix matches one of its approaches (the figure the
     /// voice used), else the straight line, as without a sidecar.
+    private static func passKey(for radar: Radar) -> String {
+        if !radar.streetLines.isEmpty, let street = radar.street { return street }
+        return radar.id
+    }
+
     private func cardDistance(to radar: Radar, from fix: Fix, roadMatches: [String: RoadMatch]) -> Double {
+        if !radar.streetLines.isEmpty {
+            return RoadApproach.minLateral(radar.streetLines, at: fix.coordinate)
+        }
         if let m = roadMatches[radar.id] { return max(0, m.distanceMetres) }
         return Geo.distance(fix.coordinate, radar.start)
     }
@@ -506,13 +584,13 @@ public final class AlertEngine {
         // A hidden fire changes nothing on the card.
         let visualIds = Set(passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .visual && $0.hidden != true }.map(\.id))
         s.visualRows = visualIds.compactMap { id in
-            guard let radar = store.radar(id: id) else { return nil }
+            guard let radar = store.radar(forPassKey: id) else { return nil }
             let d = radar.isLine ? RadarStore.gateDistance(from: fix.coordinate, to: radar) : cardDistance(to: radar, from: fix, roadMatches: roadMatches)
             return DriveSnapshot.VisualRow(radar: radar, distanceMetres: d, opposite: passing[id]?.opposite ?? false)
         }.sorted { $0.distanceMetres < $1.distanceMetres }
 
         // Points only: a line's entry stays "fired" until its exit, and the stretch card below shows it.
-        let fullFired = passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .full }.compactMap { store.radar(id: $0.id) }.filter { !$0.isLine }
+        let fullFired = passes.ledger.entries.filter { $0.passedAt == nil && $0.level == .full }.compactMap { store.radar(forPassKey: $0.id) }.filter { !$0.isLine }
         if let radar = fullFired.min(by: { cardDistance(to: $0, from: fix, roadMatches: roadMatches) < cardDistance(to: $1, from: fix, roadMatches: roadMatches) }) {
             let d = cardDistance(to: radar, from: fix, roadMatches: roadMatches)
             s.next = radar
@@ -525,7 +603,7 @@ public final class AlertEngine {
             s.content = radarContent(passed.radar, phase: .passed, distance: nil, median: median, opposite: false, at: t)
             return s
         }
-        let armed = candidates.filter { !$0.isLine && passes.state(of: $0.id, now: t) == .armed }
+        let armed = candidates.filter { !$0.isLine && passes.state(of: Self.passKey(for: $0), now: t) == .armed }
         // The card keeps the radar it already shows while that one stays armed: with several radars ahead at once
         // (a city), the nearest one flips every few fixes and the card would flicker.
         if let radar = armed.first(where: { $0.id == current.next?.id }) ?? armed.first {
@@ -542,7 +620,9 @@ public final class AlertEngine {
             return s
         }
         if let radar = candidates.first {
-            let d = RadarStore.gateDistance(from: fix.coordinate, to: radar)
+            let d = !radar.streetLines.isEmpty
+                ? RadarStore.distance(from: fix.coordinate, to: radar)
+                : RadarStore.gateDistance(from: fix.coordinate, to: radar)
             s.next = radar
             s.distanceMetres = d
             var c = radarContent(radar, phase: .watching, distance: d, median: median, opposite: false, at: t)

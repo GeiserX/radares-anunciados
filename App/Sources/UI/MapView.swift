@@ -31,14 +31,16 @@ struct MapView: View {
             UserAnnotation()
             ForEach(items) { item in
                 let radar = item.radar
-                if let line = item.line, let style = item.lineStyle {
-                    let coordinates = line.map(\.cl)
-                    if let haloStyle = style.haloStrokeStyle, let haloOpacity = style.haloOpacity {
+                if let style = item.lineStyle {
+                    ForEach(Array(item.lines.enumerated()), id: \.offset) { _, line in
+                        let coordinates = line.map(\.cl)
+                        if let haloStyle = style.haloStrokeStyle, let haloOpacity = style.haloOpacity {
+                            MapPolyline(coordinates: coordinates)
+                                .stroke(.black.opacity(haloOpacity), style: haloStyle)
+                        }
                         MapPolyline(coordinates: coordinates)
-                            .stroke(.black.opacity(haloOpacity), style: haloStyle)
+                            .stroke(radar.kind.color.opacity(style.opacity), style: style.strokeStyle)
                     }
-                    MapPolyline(coordinates: coordinates)
-                        .stroke(radar.kind.color.opacity(style.opacity), style: style.strokeStyle)
                 }
                 if let endCap = item.endCapCoordinate {
                     Annotation("", coordinate: endCap.cl, anchor: .center) {
@@ -196,10 +198,9 @@ struct MapView: View {
     /// The nearest radar to the user that can warn today, within the map radius.
     private func refreshNearest() {
         guard let me, let store = model.store else { return }
-        nearestInputs = inputs
-        nearestIdle = store.candidates(near: me, within: Thresholds.mapRadiusM, on: Date())
-            .map { MapRules.Nearest(radar: $0, metres: RadarStore.gateDistance(from: me, to: $0)) }
-            .min { $0.metres < $1.metres }
+        let (feed, now) = (CurrentFeed.shared.current, Date())
+        nearestInputs = MapRules.Inputs(store: store, generation: feed.generation, now: now)
+        nearestIdle = MapRules.nearestIdle(store: store, roads: feed.roads, near: me, within: Thresholds.mapRadiusM, on: now)
     }
 
     private var nearest: MapRules.Nearest? { MapRules.nearest(snapshot: model.driveSnapshot, idle: nearestIdle) }
@@ -231,6 +232,40 @@ enum MapRules {
     static func nearest(snapshot: DriveSnapshot?, idle: Nearest?) -> Nearest? {
         guard let next = snapshot?.next, let metres = snapshot?.distanceMetres else { return idle }
         return Nearest(radar: next, metres: metres)
+    }
+
+    /// Distance from `point` to `radar` for the idle nearest-radar card: minimum distance to its street road
+    /// polylines, or to its snapped stretch road polyline, else `RadarStore.gateDistance`.
+    static func idleDistance(from point: Coordinate, to radar: Radar, roadLine: (String) -> Polyline? = { _ in nil }) -> Double {
+        if !radar.streetLines.isEmpty {
+            return RoadApproach.minLateral(radar.streetLines, at: point)
+        }
+        if radar.isLine, let road = roadLine(radar.id) {
+            return road.project(point).lateralMetres
+        }
+        return RadarStore.gateDistance(from: point, to: radar)
+    }
+
+    /// Nearest alertable radar within `radius` of `point`, using road polyline distances for streets and stretches.
+    static func nearestIdle(
+        store: RadarStore,
+        roads: RoadGeometry? = nil,
+        near point: Coordinate,
+        within radius: Double = Thresholds.mapRadiusM,
+        on day: Date
+    ) -> Nearest? {
+        var candidates = store.candidates(near: point, within: radius, on: day)
+        if let roads {
+            let have = Set(candidates.map(\.id))
+            for id in roads.lineCandidates(near: point, within: radius) where !have.contains(id) {
+                if let radar = store.radar(id: id), radar.isLine, radar.isAlertable(on: day) {
+                    candidates.append(radar)
+                }
+            }
+        }
+        return candidates
+            .map { Nearest(radar: $0, metres: idleDistance(from: point, to: $0) { roads?.line(for: $0) }) }
+            .min { $0.metres < $1.metres }
     }
 
     /// A region of the map, as a centre and the radius of the box around it.
@@ -361,16 +396,16 @@ enum MapRules {
         }
     }
 
-    /// One radar to draw, and for a stretch the snapped road line when `roads.json` has one (never a 2-point straight
-    /// chord). An announced street published as several points is one item: its middle point, and a line through all of them.
+    /// One radar to draw, and for a stretch or announced street its road polyline part(s) (empty when no road geometry
+    /// exists; never a 2-point straight chord or synthetic link between disjoint branches).
     struct Item: Identifiable, Equatable {
         let radar: Radar
-        let line: [Coordinate]?
+        let lines: [[Coordinate]]
         var id: String { radar.id }
-        var isStreet: Bool { radar.end == nil && line != nil }
+        var isStreet: Bool { radar.end == nil && !lines.isEmpty }
 
         var lineStyle: LineStyle? {
-            guard line != nil else { return nil }
+            guard !lines.isEmpty else { return nil }
             if isStreet { return .street }
             switch radar.role {
             case .averageSpeedSection: return .averageSpeedSection
@@ -383,13 +418,18 @@ enum MapRules {
         /// marks the end of the section.
         var endCapCoordinate: Coordinate? {
             guard lineStyle == .averageSpeedSection else { return nil }
-            return line?.last
+            return lines.first?.last
         }
 
-        /// Where the marker sits: for a mobile corridor with snapped road geometry, the midpoint of the polyline so the
-        /// pin sits on the middle of the corridor rather than an off-screen endpoint; otherwise `radar.start`.
+        /// Where the marker sits:
+        /// - for an announced street with real `streetLines`, the arc-length midpoint of the longest road part;
+        /// - for a mobile corridor with snapped road geometry, the midpoint of the polyline;
+        /// - otherwise `radar.start`.
         var markerCoordinate: Coordinate {
-            if radar.role == .mobileCorridor, let line, let mid = MapRules.midpoint(of: line) {
+            if isStreet, let longest = radar.streetLines.max(by: { $0.length < $1.length }) {
+                return longest.coordinate(atAlong: longest.length / 2)
+            }
+            if radar.role == .mobileCorridor, let line = lines.first, let mid = MapRules.midpoint(of: line) {
                 return mid
             }
             return radar.start
@@ -405,18 +445,49 @@ enum MapRules {
         return line[line.count / 2]
     }
 
-    /// The announced streets among `radars` that the feed publishes as several points: same source, name and first day,
-    /// each point within `announcedStreetLinkM` of another. Keyed by the id of every point: the middle one carries the
-    /// line, the others nil. Display only; the store and the engine keep every point.
-    static func announcedStreets(_ radars: [Radar]) -> [String: [Coordinate]?] {
+    /// Announced streets among `radars`:
+    /// - When `radar.street` is present, circles sharing that street ID collapse into one item: using the real
+    ///   multipart `streetLines` when present, else falling back to the point-chain when there are multiple circles.
+    /// - When `radar.street` is nil (legacy feed), circles with the same `(source, name, validFrom)` within
+    ///   `announcedStreetLinkM` collapse into one point-chain item.
+    /// Keyed by radar ID: the representative carries its polyline part(s), suppressed siblings carry `nil`.
+    static func announcedStreets(_ radars: [Radar]) -> [String: [[Coordinate]]?] {
+        let announced = radars.filter { $0.kind == .mobileAnnounced && $0.end == nil }
+        var result: [String: [[Coordinate]]?] = [:]
+
+        // 1. Grouped by explicit `street` ID.
+        let byStreet = Dictionary(grouping: announced.filter { $0.street != nil }) { $0.street! }
+        for group in byStreet.values {
+            if let rep = group.first(where: { !$0.streetLines.isEmpty }) {
+                for radar in group { result.updateValue(nil, forKey: radar.id) }
+                result.updateValue(rep.streetLines.map(\.vertices), forKey: rep.id)
+            } else if group.count > 1 {
+                let centre = Coordinate(
+                    latitude: group.map(\.start.latitude).reduce(0, +) / Double(group.count),
+                    longitude: group.map(\.start.longitude).reduce(0, +) / Double(group.count)
+                )
+                let middle = group.min { Geo.distance($0.start, centre) < Geo.distance($1.start, centre) }!
+                for radar in group { result.updateValue(nil, forKey: radar.id) }
+                result.updateValue([inOrder(group.map(\.start), centre: centre)], forKey: middle.id)
+            }
+        }
+
+        // 2. Legacy feed without `street` ID.
         struct Key: Hashable {
             let source: String, name: String, validFrom: Date?
         }
-        var points = Dictionary(grouping: radars.filter { $0.kind == .mobileAnnounced && $0.end == nil }) {
+        var legacy: [Radar] = []
+        for radar in announced where radar.street == nil {
+            if !radar.streetLines.isEmpty {
+                result.updateValue(radar.streetLines.map(\.vertices), forKey: radar.id)
+            } else {
+                legacy.append(radar)
+            }
+        }
+        var points = Dictionary(grouping: legacy) {
             Key(source: $0.source, name: $0.name, validFrom: $0.validFrom)
         }
         points = points.filter { $0.value.count > 1 }
-        var result: [String: [Coordinate]?] = [:]
         for var rest in points.values {
             while let first = rest.first {
                 rest.removeFirst()
@@ -435,7 +506,7 @@ enum MapRules {
                 )
                 let middle = street.min { Geo.distance($0.start, centre) < Geo.distance($1.start, centre) }!
                 for radar in street { result.updateValue(nil, forKey: radar.id) }
-                result.updateValue(inOrder(street.map(\.start), centre: centre), forKey: middle.id)
+                result.updateValue([inOrder(street.map(\.start), centre: centre)], forKey: middle.id)
             }
         }
         return result
@@ -500,19 +571,19 @@ enum MapRules {
         let streets = announcedStreets(shown)
         return shown.compactMap { radar in
             if let street = streets[radar.id] {
-                guard let line = street, line.contains(where: inBox) || crosses(line) else { return nil }
-                return Item(radar: radar, line: line)
+                guard let parts = street, parts.contains(where: { $0.contains(where: inBox) || crosses($0) }) else { return nil }
+                return Item(radar: radar, lines: parts)
             }
             guard let end = radar.end else {
-                return inBox(radar.start) ? Item(radar: radar, line: nil) : nil
+                return inBox(radar.start) ? Item(radar: radar, lines: []) : nil
             }
             guard let road = roadLine(radar.id).flatMap({ $0.count >= 2 ? $0 : nil }) else {
-                return inBox(radar.start) ? Item(radar: radar, line: nil) : nil
+                return inBox(radar.start) ? Item(radar: radar, lines: []) : nil
             }
             guard inBox(radar.start) || inBox(end) || crosses(road) else {
                 return nil
             }
-            return Item(radar: radar, line: road)
+            return Item(radar: radar, lines: [road])
         }
     }
 }
