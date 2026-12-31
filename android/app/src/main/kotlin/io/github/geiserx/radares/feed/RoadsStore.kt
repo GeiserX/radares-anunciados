@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The road sidecar: filesDir/roads.json, its ETag and dates in roads.meta.json, and the decoded roads in memory. Asked
-// for after the feed answered. It never touches the feed's health: without roads the map draws markers and no lines,
-// and the warnings do not use it. No backup file: the bundled snapshot stands in for a missing or broken one.
+// for after the feed answered. A sidecar failure leaves feed health alone. Without roads, stretches use their
+// gates and points use the straight-line rule. The bundled snapshot stands in for a missing or broken file.
 
 package io.github.geiserx.radares.feed
 

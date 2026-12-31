@@ -343,8 +343,12 @@ class MapSession(context: Context, val camera: MapCamera, opensAt: Coordinate?) 
 
     private fun drawLine(item: MapItem): List<Overlay> {
         val style = lineStyle(item) ?: return emptyList()
+        return item.lines.flatMap { drawPart(it, style) }
+    }
+
+    private fun drawPart(part: List<Coordinate>, style: LineStyle): List<Overlay> {
         val density = map.resources.displayMetrics.density
-        val points = item.line.orEmpty().map { it.point() }
+        val points = part.map { it.point() }
         fun stroke(color: Int, widthDp: Float) = Polyline().apply {
             setPoints(points)
             outlinePaint.color = color
@@ -460,6 +464,7 @@ fun MapScreen(graph: AppGraph, session: MapSession, clock: () -> Instant = Insta
     val day by remember(clock) { madridDays(clock) }.collectAsStateWithLifecycle(null)
     val snapshot by graph.snapshot.collectAsState()
     val store by graph.feed.store.collectAsState()
+    val roadGeometry by graph.roads.roads.collectAsState()
     val driveOn by graph.driveOn.collectAsState()
     val foreground by graph.location.fix.collectAsState()
     val lastKnown by graph.location.lastKnown.collectAsState()
@@ -515,7 +520,7 @@ fun MapScreen(graph: AppGraph, session: MapSession, clock: () -> Instant = Insta
     LaunchedEffect(session, locale, day) {
         combine(session.viewport, graph.feed.store, graph.roads.roads, ::Triple).conflate().collect { (box, radars, roads) ->
             if (box == null || radars == null) return@collect
-            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, clock()) { roads?.line(it) } }
+            val visible = withContext(Dispatchers.Default) { visibleItems(radars, box, clock()) { roads?.line(it)?.vertices } }
             session.showRadars(visible, locale)
             delay(250)
         }
@@ -535,8 +540,8 @@ fun MapScreen(graph: AppGraph, session: MapSession, clock: () -> Instant = Insta
                 ExtendedFloatingActionButton(onClick = session::recentre) { Text(stringResource(R.string.map_recenter)) }
             }
             MapCardView(
-                remember(access, snapshot, me, store, locale, lastKnown, locatingTimedOut, day) {
-                    mapCard(access, snapshot, me?.coordinate, store, clock(), locale, lastKnown, locatingTimedOut)
+                remember(access, snapshot, me, store, locale, lastKnown, locatingTimedOut, day, roadGeometry) {
+                    mapCard(access, snapshot, me?.coordinate, store, clock(), locale, lastKnown, locatingTimedOut, roadGeometry)
                 },
                 onAppSettings = { openAppSettings(context) },
                 onLocationSettings = { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },

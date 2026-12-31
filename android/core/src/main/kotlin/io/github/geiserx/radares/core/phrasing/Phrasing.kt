@@ -33,14 +33,19 @@ object Phrasing {
 
         return when (event.kind) {
             is AlertEvent.Kind.Warn -> {
-                var spoken = if (en) "$title $distance metres ahead" else "$title a $distance metros"
+                val warning = if (radar.hasStreetLines) "$title · ${radar.name}" else "$title ${if (en) "in" else "a"} $distance m"
+                var spoken = when {
+                    radar.hasStreetLines -> "$title, ${radar.name}"
+                    en -> "$title $distance metres ahead"
+                    else -> "$title a $distance metros"
+                }
                 if (alsoAt != null) {
                     spoken += if (en) ", and another at ${roundedDistance(alsoAt)}" else ", y otro a ${roundedDistance(alsoAt)}"
                 }
                 if (direction != null) spoken += if (en) ", towards $direction" else ", sentido $direction"
                 spoken += "."
                 if (limit != null) spoken += if (en) " Limit $limit." else " Límite $limit."
-                Phrase(spoken = spoken, title = "$title ${if (en) "in" else "a"} $distance m", body = body(radar, locale))
+                Phrase(spoken = spoken, title = warning, body = body(radar, locale))
             }
             AlertEvent.Kind.StretchEntered -> {
                 val length = lengthText(radar.lengthMetres ?: 0.0, locale)

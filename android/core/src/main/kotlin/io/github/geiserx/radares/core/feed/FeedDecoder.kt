@@ -10,6 +10,8 @@ import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
+import io.github.geiserx.radares.core.model.DirectionConfidence
+import io.github.geiserx.radares.core.roads.Polyline
 import java.net.URI
 import java.time.DateTimeException
 import java.time.Instant
@@ -41,6 +43,8 @@ object FeedDecoder {
             line.end?.let { endpointIndex.getOrPut(it) { mutableListOf() }.add(i) }
         }
         val limitFromSection = HashMap<Int, Int>()
+        // Only one circle carries the geometry. Share the decoded parts regardless of feature order.
+        val streets = points.filter { it.street != null && it.hasStreetLines }.associate { it.street to it.streetLines }
         val kept = ArrayList<Radar>(points.size)
         for (point in points) {
             val owners = if (point.kind == Kind.SECTION) endpointIndex[point.start] else null
@@ -51,7 +55,8 @@ object FeedDecoder {
                 }
                 continue
             }
-            kept.add(point)
+            val parts = streets[point.street]
+            kept.add(if (parts == null || parts === point.streetLines) point else point.copy(streetLines = parts))
         }
         val result = ArrayList<Radar>(kept.size + lines.size)
         result.addAll(kept)
@@ -125,6 +130,11 @@ object FeedDecoder {
             url = props.url?.takeIf { isUrl(it) },
             province = props.province,
             travelBearing = travelBearing,
+            directionConfidence = travelBearing?.let {
+                if (props.directionConfidence == "high") DirectionConfidence.HIGH else DirectionConfidence.LOW
+            },
+            street = props.street?.takeIf { kind == Kind.MOBILE_ANNOUNCED },
+            streetLines = if (kind == Kind.MOBILE_ANNOUNCED) props.lines.orEmpty().mapNotNull { Polyline.fromEncoded(it) } else emptyList(),
             geometryIsChord = props.geometryIsChord,
             sectionOf = props.sectionOf,
         )

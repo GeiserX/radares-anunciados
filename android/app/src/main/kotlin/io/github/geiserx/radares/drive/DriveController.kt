@@ -32,6 +32,7 @@ import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.core.geo.Geo
 import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Fix
+import io.github.geiserx.radares.core.roads.RoadGeometry
 import io.github.geiserx.radares.core.secondsSince
 import io.github.geiserx.radares.health.AppEvents
 import java.time.Instant
@@ -191,9 +192,9 @@ class DriveController(
      * A new feed arrived: the drive in progress reads it from the next fix, and what already fired stays fired. A
      * warned radar the new feed no longer has is closed, and its notification goes.
      */
-    fun replaceStore(store: RadarStore) {
+    fun replaceStore(store: RadarStore, roads: RoadGeometry? = null) {
         val engine = engine ?: return
-        dispatch(engine.replace(store), engine, null)
+        dispatch(engine.replace(store, roads), engine, null)
     }
 
     fun onFix(fix: Fix) {

@@ -7,6 +7,7 @@ package io.github.geiserx.radares.core
 
 import io.github.geiserx.radares.core.engine.AlertEngine
 import io.github.geiserx.radares.core.engine.AlertEvent
+import io.github.geiserx.radares.core.engine.Level
 import io.github.geiserx.radares.core.engine.PassLedger
 import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.model.Fix
@@ -15,7 +16,6 @@ import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
@@ -28,8 +28,8 @@ data class Vector(
     val description: String,
     val locale: String? = null,
     val negativeControl: Boolean? = null,
-    /// Drives over the road fixture (feed-sample-roads.geojson and roads-sample.json): the Kotlin port has no road
-    /// sidecar and no road rule yet, so these are skipped, and the workflow counts the skips (SPEC 10).
+    val roadsDisabled: Boolean = false,
+    val hidden: List<String> = emptyList(),
     val roadFixture: Boolean? = null,
     val fixes: List<VFix>,
     val expected: List<VEvent>,
@@ -47,6 +47,7 @@ data class Vector(
         val tolerance: Double? = null,
         val late: Boolean? = null,
         val opposite: Boolean? = null,
+        val held: Boolean = false,
         val spoken: String? = null,
         val exitReason: String? = null,
     )
@@ -80,6 +81,7 @@ data class Vector(
 
 class VectorRun {
     val events = mutableListOf<Pair<Int, AlertEvent>>()
+    val hidden = mutableListOf<AlertEvent>()
     val mismatches = mutableListOf<String>()
 }
 
@@ -88,14 +90,16 @@ object VectorRunner {
     /// The wall clock matters: the "Radar superado" card lasts 4 s of `now`, and the vectors are dated 2026-10-07, so
     /// after a pass the phase reads `watching`, as it does on iOS.
     fun run(vector: Vector, store: RadarStore, ledger: PassLedger = PassLedger()): VectorRun {
-        val engine = AlertEngine(store, ledger, locale = localeOf(vector.locale ?: "es_ES"))
+        val engine = AlertEngine(store, ledger, if (vector.roadsDisabled) null else Fixtures.roads, locale = localeOf(vector.locale ?: "es_ES"))
         val run = VectorRun()
         // A snapshot check the fix loop never reaches would otherwise pass silently.
         for (check in vector.snapshots ?: emptyList()) {
             if (check.fixIndex < 0 || check.fixIndex >= vector.fixes.size) run.mismatches.add("snapshot at ${check.fixIndex} never reached: the vector has ${vector.fixes.size} fixes")
         }
         for ((i, fix) in vector.fixList.withIndex()) {
-            for (e in engine.ingest(fix)) run.events.add(i to e)
+            for (e in engine.ingest(fix)) {
+                if (e.content.hidden) run.hidden.add(e) else run.events.add(i to e)
+            }
             for (check in vector.snapshots ?: emptyList()) {
                 if (check.fixIndex != i) continue
                 val s = engine.snapshot
@@ -110,6 +114,12 @@ object VectorRunner {
                 }
                 if (check.phase != null && s.content.phase.raw != check.phase) run.mismatches.add("fix $i: phase ${s.content.phase.raw} vs ${check.phase}")
             }
+        }
+        val hiddenIds = run.hidden.map { it.radar?.id }
+        if (hiddenIds != vector.hidden) run.mismatches.add("hidden $hiddenIds vs ${vector.hidden}")
+        for (event in run.hidden) {
+            if (event.kind != AlertEvent.Kind.Warn(Level.VISUAL) ||
+                event.phrase != null || !event.content.opposite) run.mismatches.add("invalid hidden event: ${describe(event)}")
         }
         run.mismatches.addAll(compare(run.events.map { it.second }, vector.expected))
         return run
@@ -141,6 +151,7 @@ object VectorRunner {
                 val got = e.distance ?: -1.0
                 if (abs(got - x.distance) > (x.tolerance ?: 40.0)) out.add("event $i: distance $got vs ${x.distance} ± ${x.tolerance ?: 40.0}")
             }
+            if (x.held != e.content.held) out.add("event $i: held ${e.content.held} vs ${x.held}")
             if (x.late != null && x.late != e.late) out.add("event $i: late ${e.late} vs ${x.late}")
             if (x.opposite != null && x.opposite != e.content.opposite) out.add("event $i: opposite ${e.content.opposite} vs ${x.opposite}")
             if (x.spoken != null && x.spoken != e.phrase?.spoken) out.add("event $i: spoken \"${e.phrase?.spoken ?: "nil"}\" vs \"${x.spoken}\"")
@@ -163,8 +174,7 @@ class VectorSuiteTest {
             DynamicTest.dynamicTest(file.nameWithoutExtension) {
                 val vector = Vector.load(file)
                 assertEquals(file.nameWithoutExtension, vector.name, "the vector's name matches its file")
-                assumeFalse(vector.roadFixture == true, "${vector.name} drives over the road fixture: no road rule in the Kotlin port yet")
-                val run = VectorRunner.run(vector, Fixtures.store)
+                val run = VectorRunner.run(vector, Fixtures.vectorStore)
                 if (vector.negativeControl == true) {
                     assertFalse(run.mismatches.isEmpty(), "${vector.name}: the harness accepted a vector whose expectation is known to be wrong")
                     if (run.events.size != vector.expected.size) {
@@ -179,13 +189,14 @@ class VectorSuiteTest {
         }
     }
 
-    /// The suite cannot pass by running nothing: the dir exists, holds at least the 28 vectors of 2026-10-23, and at
+    /// The suite cannot pass by running nothing: the dir exists, holds all 51 shared vectors, and at
     /// least one of them is a negative control.
     @Test
     fun theVectorDirectoryIsThereAndNotEmpty() {
         val files = Vector.files()
         println("route vectors found: ${files.size}")
-        assertTrue(files.size >= 28, "expected at least 28 vectors in ${Fixtures.vectorsDir}, found ${files.size}")
+        assertTrue(files.size >= 51, "expected at least 51 vectors in ${Fixtures.vectorsDir}, found ${files.size}")
+        assertTrue(files.count { Vector.load(it).roadFixture == true } >= 23)
         assertTrue(files.any { Vector.load(it).negativeControl == true }, "no negativeControl vector: the suite could not prove it can fail")
     }
 
@@ -194,7 +205,7 @@ class VectorSuiteTest {
     fun theNegativeControlFailsOnTheEventCount() {
         val negatives = Vector.files().map { Vector.load(it) }.filter { it.negativeControl == true && it.roadFixture != true }
         assertTrue(negatives.isNotEmpty())
-        val countMismatches = negatives.map { VectorRunner.run(it, Fixtures.store).mismatches.first() }
+        val countMismatches = negatives.map { VectorRunner.run(it, Fixtures.vectorStore).mismatches.first() }
         assertTrue(countMismatches.any { it.contains("expected 1 events, got 2") }, "$countMismatches")
     }
 
@@ -202,9 +213,9 @@ class VectorSuiteTest {
     @Test
     fun aSnapshotCheckBeyondTheLastFixFailsTheVector() {
         val vector = Vector.load("corridor-n232-from-west").copy(snapshots = listOf(Vector.VSnapshot(fixIndex = 99_999, remainingMetres = 1.0)))
-        val run = VectorRunner.run(vector, Fixtures.store)
+        val run = VectorRunner.run(vector, Fixtures.vectorStore)
         assertTrue(run.mismatches.any { it.contains("never reached") }, "${run.mismatches}")
         val negative = Vector.load("corridor-n232-from-west").copy(snapshots = listOf(Vector.VSnapshot(fixIndex = -1, remainingMetres = 1.0)))
-        assertTrue(VectorRunner.run(negative, Fixtures.store).mismatches.any { it.contains("never reached") }, "a negative index is never reached either")
+        assertTrue(VectorRunner.run(negative, Fixtures.vectorStore).mismatches.any { it.contains("never reached") }, "a negative index is never reached either")
     }
 }

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Port of Sources/RadaresCore/Roads/RoadGeometry.swift: roads.json (version 1) in memory, by feature id. A stretch has
 // the road line from the feed's first vertex to its last; a point radar has its approaches, each in the direction of
-// travel and ending at the radar. The lines are decoded at load (about 70,000 vertices, 2.5 MB): the map asks for all of
-// them on every pan. The approaches stay encoded until asked for. Gates are checked, not kept: nothing here reads them.
+// travel and ending at the radar. Decode lines and gates at load for indexing, and cache point approaches on demand.
 
 package io.github.geiserx.radares.core.roads
 
@@ -25,19 +24,36 @@ internal data class RoadsFile(val version: Int, val precision: Int? = null, val 
 }
 
 class RoadGeometry internal constructor(
-    private val lines: Map<String, List<Coordinate>>,
+    private val lines: Map<String, Polyline>,
     private val approaches: Map<String, List<String>>,
     private val precision: Int,
+    private val gates: Map<String, Gates> = emptyMap(),
 ) {
-    /// The number of feature ids with geometry.
+    data class Gates(val start: List<Polyline>, val end: List<Polyline>)
+
+    companion object {
+        /** Decode a local sample of any size. Downloads must pass RoadsValidator's coverage check. */
+        fun decode(data: ByteArray): RoadGeometry = when (val result = RoadsValidator.validate(data, minimumEntries = 0)) {
+            is RoadsValidation.Valid -> result.roads
+            is RoadsValidation.Invalid -> throw IllegalArgumentException(result.error.toString())
+        }
+    }
+
+    private val index = LineIndex(lines.mapValues { listOf(it.value) })
+    private val cache = mutableMapOf<String, List<Polyline>>()
     val count: Int get() = lines.size + approaches.size
 
-    /// The road under the stretch `id`; null when the file has none. The same list every time.
-    fun line(id: String): List<Coordinate>? = lines[id]
+    fun line(id: String): Polyline? = lines[id]
+    fun gates(id: String): Gates? = gates[id]
+    fun lineCandidates(near: Coordinate, metres: Double) = index.candidates(near, metres)
 
-    /// The roads that lead to the point radar `id`; null when the file has none.
-    fun approaches(id: String): List<List<Coordinate>>? =
-        approaches[id]?.mapNotNull { Polyline.decode(it, precision) }?.takeIf { it.isNotEmpty() }
+    @Synchronized
+    fun approaches(id: String): List<Polyline>? {
+        val encoded = approaches[id] ?: return null
+        cache[id]?.let { return it }
+        if (cache.size >= 512) cache.clear()
+        return encoded.mapNotNull { Polyline.fromEncoded(it, precision) }.also { cache[id] = it }
+    }
 }
 
 sealed class RoadsError {
@@ -59,7 +75,9 @@ sealed class RoadsValidation {
 object RoadsValidator {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun validate(data: ByteArray): RoadsValidation {
+    fun validate(data: ByteArray): RoadsValidation = validate(data, Thresholds.roadsMinEntries)
+
+    internal fun validate(data: ByteArray, minimumEntries: Int): RoadsValidation {
         if (data.size > Thresholds.roadsMaxBytes) return RoadsValidation.Invalid(RoadsError.TooLarge(data.size))
         val file = try {
             json.decodeFromString(RoadsFile.serializer(), data.decodeToString())
@@ -68,20 +86,27 @@ object RoadsValidator {
         }
         if (file.version != 1) return RoadsValidation.Invalid(RoadsError.WrongVersion(file.version))
         val precision = file.precision ?: 5
-        val lines = HashMap<String, List<Coordinate>>()
+        val lines = HashMap<String, Polyline>()
+        val gates = HashMap<String, RoadGeometry.Gates>()
         val approaches = HashMap<String, List<String>>()
         for ((id, entry) in file.features) {
             val toRadar = entry.approaches.orEmpty().map { it.polyline }
-            val toGates = (entry.gates?.start.orEmpty() + entry.gates?.end.orEmpty()).map { it.polyline }
-            if ((toRadar + toGates).any { Polyline.decode(it, precision) == null }) return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id))
+            if (toRadar.any { Polyline.decode(it, precision) == null }) return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id))
+            val decodedGates = entry.gates?.let { g ->
+                RoadGeometry.Gates(
+                    g.start.orEmpty().map { Polyline.fromEncoded(it.polyline, precision) ?: return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id)) },
+                    g.end.orEmpty().map { Polyline.fromEncoded(it.polyline, precision) ?: return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id)) },
+                )
+            }
             if (entry.line != null) {
-                lines[id] = Polyline.decode(entry.line, precision) ?: return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id))
+                lines[id] = Polyline.fromEncoded(entry.line, precision) ?: return RoadsValidation.Invalid(RoadsError.BrokenPolyline(id))
+                if (decodedGates != null) gates[id] = decodedGates
             } else if (toRadar.isNotEmpty()) {
                 approaches[id] = toRadar
             }
         }
-        val roads = RoadGeometry(lines, approaches, precision)
-        if (roads.count < Thresholds.roadsMinEntries) return RoadsValidation.Invalid(RoadsError.TooFewEntries(roads.count))
+        val roads = RoadGeometry(lines, approaches, precision, gates)
+        if (roads.count < minimumEntries) return RoadsValidation.Invalid(RoadsError.TooFewEntries(roads.count))
         return RoadsValidation.Valid(roads)
     }
 }

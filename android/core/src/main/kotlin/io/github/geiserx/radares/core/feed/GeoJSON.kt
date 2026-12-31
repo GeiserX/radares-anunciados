@@ -102,6 +102,9 @@ data class GeoJSONProperties(
     val directionSemantics: String? = null,
     val geometryIsChord: Boolean? = null,
     val sectionOf: String? = null,
+    val directionConfidence: String? = null,
+    val street: String? = null,
+    val lines: List<String>? = null,
 ) {
     companion object {
         fun decode(e: JsonElement, path: String): GeoJSONProperties {
@@ -124,6 +127,9 @@ data class GeoJSONProperties(
                 bearing = runCatching { o.optDouble("bearing", path) }.getOrNull(),
                 directionSemantics = runCatching { o.optString("direction_semantics", path) }.getOrNull(),
                 geometryIsChord = runCatching { o.optBool("geometry_is_chord", path) }.getOrNull(),
+                directionConfidence = (o["direction_confidence"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                street = (o["street"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() },
+                lines = (o["lines"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
                 sectionOf = runCatching { o.optString("section_of", path) }.getOrNull(),
             )
         }

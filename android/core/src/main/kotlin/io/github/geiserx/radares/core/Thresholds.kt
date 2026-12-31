@@ -70,6 +70,18 @@ object Thresholds {
     // Feed (design 5)
     const val feedMinFeatures: Int = 2000
     const val feedTimeoutSeconds: Double = 15.0
+    const val stretchPolylineLossFixes = 5
+    const val stretchPolylineLossMaxAccuracyM = 50.0
+    const val roadMatchLateralM = 25.0
+    const val roadMatchAccuracyFactor = 1.5
+    const val roadMatchCourseDeg = 45.0
+    const val roadAlongJumpFactor = 3.0
+    const val roadAlongJumpFloorM = 50.0
+    const val roadOffLateralM = 60.0
+    const val roadOffMaxAccuracyM = 20.0
+    const val roadOffFixes = 3
+    const val roadChunkM = 2000.0
+
     /// A roads.json with fewer usable entries is not the real one.
     const val roadsMinEntries: Int = 500
     /// roads.json larger than this is refused.

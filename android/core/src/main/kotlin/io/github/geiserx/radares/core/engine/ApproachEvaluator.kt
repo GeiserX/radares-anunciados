@@ -42,21 +42,7 @@ object ApproachEvaluator {
         val toGate = Geo.bearing(fix.coordinate, gate)
         val ahead = isAhead(Geo.angleDiff(courseDegrees, toGate))
 
-        var closing = false
-        val n = previousDistances.size
-        if (n >= Thresholds.closingFixes) {
-            closing = true
-            var later = distance
-            for (i in n - 1 downTo n - Thresholds.closingFixes) {
-                val earlier = previousDistances[i]
-                if (earlier - later < Thresholds.closingMinM) {
-                    closing = false
-                    break
-                }
-                later = earlier
-            }
-        }
-
+        val closing = isClosing(previousDistances, distance)
         val inRange = distance <= warnDistance
         val directionMatch = if (bearing != null && !bidirectional) {
             matchesDirection(Geo.angleDiff(courseDegrees, bearing))
@@ -67,6 +53,16 @@ object ApproachEvaluator {
         val late = firstSeen < warnDistance - Thresholds.lateBandM
         val crossTrack = Geo.crossTrack(gate, fix.coordinate, courseDegrees)
         return Approach(ahead, closing, inRange, directionMatch, late, distance, crossTrack)
+    }
+
+    internal fun isClosing(previous: List<Double>, distance: Double): Boolean {
+        if (previous.size < Thresholds.closingFixes) return false
+        var later = distance
+        for (i in previous.lastIndex downTo previous.size - Thresholds.closingFixes) {
+            if (previous[i] - later < Thresholds.closingMinM) return false
+            later = previous[i]
+        }
+        return true
     }
 
     /// The cone of design 2.3 is inclusive: exactly aheadDeg off is still ahead.

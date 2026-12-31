@@ -59,7 +59,7 @@ class EngineTripTest {
     @Test
     fun aSectionShownOppositeIsEnteredOnTheReturn() {
         val end = Geo.destination(gate, 90.0, 3000.0)
-        val engine = engine(makeRadar(id = "s", kind = Kind.SECTION, role = Role.AVERAGE_SPEED_SECTION, start = gate, end = end, bearing = 90.0))
+        val engine = engine(makeRadar(id = "s", kind = Kind.STRETCH, role = Role.AVERAGE_SPEED_SECTION, start = gate, end = end, bearing = 90.0))
         val out = drive(engine, straightFixes(end, 270.0, 30.0, 1200.0, 4000.0))
         assertEquals(listOf<AlertEvent.Kind>(AlertEvent.Kind.Warn(Level.VISUAL)), out.map { it.kind }, "shown once, not on every fix")
         val back = drive(engine, straightFixes(gate, 90.0, 30.0, 1200.0, 3500.0, start = t0.plusSeconds(240.0)))

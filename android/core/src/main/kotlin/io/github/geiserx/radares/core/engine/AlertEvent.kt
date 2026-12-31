@@ -52,12 +52,14 @@ data class DriveContent(
     val speedKmh: Int? = null,
     /// The row is a radar for the opposite flow ("sentido contrario").
     val opposite: Boolean = false,
-    /// Inside a stretch: chord minus the projection of the car, labelled "aprox." by the surfaces.
+    /// Remaining road distance in a stretch, with the chord as a fallback.
     val stretchRemainingMetres: Int? = null,
     /// Inside an average-speed section: path length since entry over elapsed time.
     val avgKmh: Int? = null,
     val note: String? = null,
     val updatedAt: Instant,
+    val held: Boolean = false,
+    val hidden: Boolean = false,
 ) {
     companion object {
         /// The idle card: nothing ahead. English by phone locale, like every other title the core writes.

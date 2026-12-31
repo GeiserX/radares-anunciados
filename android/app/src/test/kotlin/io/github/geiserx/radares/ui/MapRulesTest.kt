@@ -4,6 +4,7 @@
 
 package io.github.geiserx.radares.ui
 
+import io.github.geiserx.radares.Fixtures
 import io.github.geiserx.radares.core.Thresholds
 import io.github.geiserx.radares.core.engine.DriveContent
 import io.github.geiserx.radares.core.engine.DrivePhase
@@ -14,6 +15,7 @@ import io.github.geiserx.radares.core.model.Coordinate
 import io.github.geiserx.radares.core.model.Kind
 import io.github.geiserx.radares.core.model.Radar
 import io.github.geiserx.radares.core.model.Role
+import io.github.geiserx.radares.core.roads.Polyline
 import io.github.geiserx.radares.drive.LocationAccess
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.map
@@ -127,10 +129,23 @@ class MapRulesTest {
         val road = listOf(Coordinate(41.0, -1.0), Coordinate(41.0, -1.02), Coordinate(41.05, -1.02), Coordinate(41.05, -1.0))
         val store = RadarStore(listOf(stretch("known", Role.AVERAGE_SPEED_SECTION), stretch("unknown", Role.MOBILE_CORRIDOR)))
         val (known, unknown) = visibleItems(store, box, now) { id -> road.takeIf { id == "known" } }
-        assertEquals(road, known.line)
-        assertEquals(null, unknown.line)
+        assertEquals(listOf(road), known.lines)
+        assertTrue(unknown.lines.isEmpty())
         assertEquals(null, lineStyle(unknown))
         assertEquals(unknown.radar.start, unknown.at)
+    }
+
+    @Test
+    fun theIdleCardRanksTheActualStretchRoadAheadOfANearbyPoint() {
+        val id = "dgt_invive-curve-road"
+        val line = Fixtures.roads.line(id)!!
+        val bend = line.coordinate(line.length / 2)
+        val stretch = Fixtures.vectorStore.radar(id)!!
+        val point = radar("point", bend.latitude + 0.001, bend.longitude)
+        val store = RadarStore(listOf(point, stretch))
+        assertTrue(RadarStore.distance(bend, stretch) > 200.0)
+        val card = mapCard(LocationAccess.READY, null, bend, store, now, es, roads = Fixtures.roads) as MapCard.Nearest
+        assertEquals(0, card.content.distanceMetres)
     }
 
     @Test
@@ -138,18 +153,18 @@ class MapRulesTest {
         // 1 km east, then 3 km north: halfway is 1 km up the second leg.
         val corner = Geo.destination(me, 90.0, 1000.0)
         val road = listOf(me, corner, Geo.destination(corner, 0.0, 3000.0))
-        val corridor = MapItem(stretch("c", Role.MOBILE_CORRIDOR), road)
+        val corridor = MapItem(stretch("c", Role.MOBILE_CORRIDOR), listOf(road))
         val expected = Geo.destination(corner, 0.0, 1000.0)
         assertTrue(Geo.distance(expected, corridor.at) <= 2.0)
-        assertEquals(me, MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), road).at)
+        assertEquals(me, MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), listOf(road)).at)
     }
 
     @Test
     fun theSectionStandsOutAndTheHintsAreThinAndDashed() {
         val road = listOf(me, Coordinate(41.05, -1.0))
-        val section = lineStyle(MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), road))!!
-        val corridor = lineStyle(MapItem(stretch("c", Role.MOBILE_CORRIDOR), road))!!
-        val street = lineStyle(MapItem(streetPoint("a", 0.0), road))!!
+        val section = lineStyle(MapItem(stretch("s", Role.AVERAGE_SPEED_SECTION), listOf(road)))!!
+        val corridor = lineStyle(MapItem(stretch("c", Role.MOBILE_CORRIDOR), listOf(road)))!!
+        val street = lineStyle(MapItem(streetPoint("a", 0.0), listOf(road)))!!
         assertEquals(LineStyle(0xFFFF9F0A.toInt(), 217, 3.5f, null, ends = true), section)
         assertEquals(LineStyle(0xFFFF9F0A.toInt(), 115, 2.5f, listOf(10f, 6f)), corridor)
         assertEquals(0xFF0A84FF.toInt(), street.color)
@@ -174,8 +189,26 @@ class MapRulesTest {
         assertTrue(item.radar.id in listOf("b", "c"), "the middle, not an end: ${item.radar.id}")
         assertTrue(item.isStreet)
         val ends = listOf("a", "b", "c", "d").map { id -> points.first { it.id == id }.start }
-        assertTrue(item.line == ends || item.line == ends.reversed(), "from one end to the other")
+        assertTrue(item.lines.single() == ends || item.lines.single() == ends.reversed(), "from one end to the other")
         assertEquals(4, store.candidates(me, Thresholds.mapRadiusM, now).size, "the alerts keep every point")
+    }
+
+    @Test
+    fun theStreetIdGroupsDistantCirclesAndTheMarkerFollowsTheLongestPart() {
+        val corner = Geo.destination(me, 90.0, 1000.0)
+        val long = Polyline(listOf(me, corner, Geo.destination(corner, 0.0, 3000.0)))
+        val short = Polyline(listOf(Coordinate(41.0, -0.7), Coordinate(41.001, -0.7)))
+        val a = streetPoint("a", 8000.0).copy(street = "one", streetLines = listOf(short, long))
+        val b = a.copy(id = "b", name = "Another label", start = short.vertices.first())
+        val store = RadarStore(listOf(a, b))
+        val item = visibleItems(store, box, now).single()
+        assertEquals(listOf(short.vertices, long.vertices), item.lines)
+        assertTrue(Geo.distance(Geo.destination(corner, 0.0, 1000.0), item.at) < 2.0)
+        assertEquals(item, visibleItems(store, MapBox(40.99, 41.01, -0.71, -0.69), now).single())
+        assertTrue(visibleItems(store, MapBox(40.99, 41.01, -0.86, -0.84), now).isEmpty())
+        assertEquals(0, (card(store = store) as MapCard.Nearest).content.distanceMetres)
+        val separate = a.copy(id = "other", street = "two")
+        assertEquals(2, visibleItems(RadarStore(listOf(a, separate)), box, now).size)
     }
 
     @Test
@@ -188,7 +221,7 @@ class MapRulesTest {
         val items = visibleItems(RadarStore(points), box, now)
         assertEquals(3, items.size)
         assertEquals(2, items.count { it.isStreet })
-        assertEquals(null, items.single { it.radar.id == "alone" }.line)
+        assertTrue(items.single { it.radar.id == "alone" }.lines.isEmpty())
     }
 
     @Test

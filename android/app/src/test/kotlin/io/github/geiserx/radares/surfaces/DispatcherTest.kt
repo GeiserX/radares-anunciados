@@ -30,7 +30,7 @@ class DispatcherTest {
 
     private class Run(val speaker: FakeSpeaker, val poster: FakePoster, val events: RecordingEvents)
 
-    private fun drive(vector: Fixtures.Vector): Run {
+    private fun drive(vector: Fixtures.Vector, refreshRoads: Boolean = false): Run {
         val speaker = FakeSpeaker()
         val poster = FakePoster()
         val events = RecordingEvents()
@@ -42,7 +42,10 @@ class DispatcherTest {
             clock = { now },
             // The wall-clock default, exactly as the core vector suite builds the engine; the ledger carries over
             // from one drive to the next as passes.json does in the app.
-            engineFactory = { resuming -> AlertEngine(Fixtures.store, if (resuming) saved else saved.copy(stretch = null), locale = vector.locale) },
+            engineFactory = { resuming ->
+                AlertEngine(Fixtures.vectorStore, if (resuming) saved else saved.copy(stretch = null),
+                    if (vector.roadsDisabled || refreshRoads) null else Fixtures.roads, locale = vector.locale)
+            },
             sink = dispatcher,
             events = events,
             ledgerSaver = { saved = it },
@@ -52,7 +55,8 @@ class DispatcherTest {
             locale = vector.locale,
         )
         controller.onWake(Wake.InVehicle)
-        for (fix in vector.fixes) {
+        for ((index, fix) in vector.fixes.withIndex()) {
+            if (refreshRoads && index == 1) controller.replaceStore(Fixtures.vectorStore, Fixtures.roads)
             now = fix.timestamp
             controller.onFix(fix)
         }
@@ -60,7 +64,7 @@ class DispatcherTest {
     }
 
     @TestFactory
-    fun everyVectorSpeaksItsSentences(): List<DynamicTest> = Fixtures.vectors().filter { !it.negativeControl && !it.roadFixture }.map { vector ->
+    fun everyVectorSpeaksItsSentences(): List<DynamicTest> = Fixtures.vectors().filterNot { it.negativeControl }.map { vector ->
         DynamicTest.dynamicTest(vector.name) {
             val run = drive(vector)
             assertEquals(vector.expected.mapNotNull { it.spoken }, run.speaker.spoken, "spoken sentences of ${vector.name}")
@@ -76,6 +80,14 @@ class DispatcherTest {
             val passed = vector.expected.filter { it.kind == "passed" }.mapNotNull { it.radar }
             assertEquals(passed, run.poster.removed, "removed on pass in ${vector.name}")
         }
+    }
+
+    @Test
+    fun theSameFeedGetsRoadMatchingAsSoonAsItsSidecarArrives() {
+        val vector = Fixtures.vectors().single { it.name == "road-hairpin" }
+        val run = drive(vector, refreshRoads = true)
+        assertEquals(vector.expected.mapNotNull { it.spoken }, run.speaker.spoken)
+        assertEquals(1, run.poster.posted.size)
     }
 
     @Test

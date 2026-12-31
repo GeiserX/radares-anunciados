@@ -51,9 +51,16 @@ class PassTracker(ledger: PassLedger) {
     fun firedOpposite(id: String): Boolean = ledger.entry(id)?.opposite == true
 
     /// `opposite`: for the other flow. `paced`: `VISUAL` only because another sentence was just spoken.
-    fun fire(id: String, level: Level, now: Instant, opposite: Boolean = false, paced: Boolean = false) {
+    fun fire(id: String, level: Level, now: Instant, opposite: Boolean = false, paced: Boolean = false, held: Boolean = false, hidden: Boolean = false) {
         armed.remove(id)
-        ledger = ledger.upsert(PassLedger.Entry(id = id, firedAt = now, level = level, opposite = opposite, paced = paced))
+        ledger = ledger.upsert(PassLedger.Entry(id = id, firedAt = now, level = level, opposite = opposite, paced = paced, held = held, hidden = hidden))
+    }
+
+    fun isHidden(id: String) = ledger.entry(id)?.hidden == true
+
+    fun canUpgrade(id: String): Boolean {
+        val entry = ledger.entry(id) ?: return false
+        return entry.level == Level.VISUAL && entry.held && entry.passedAt == null
     }
 
     /// True when a fire demoted by the pacing gap may still be spoken: paced, not passed. False after the one upgrade.
@@ -62,10 +69,10 @@ class PassTracker(ledger: PassLedger) {
         return entry.level == Level.VISUAL && entry.paced && entry.passedAt == null
     }
 
-    /// The one upgrade of a paced fire. The fire time (and so the cooldown) is unchanged.
+    /// The one upgrade of a held or paced fire. The fire time (and so the cooldown) is unchanged.
     fun upgrade(id: String) {
         val entry = ledger.entry(id) ?: return
-        if (canUpgradePaced(id)) ledger = ledger.upsert(entry.copy(level = Level.FULL, paced = false))
+        if (canUpgrade(id) || canUpgradePaced(id)) ledger = ledger.upsert(entry.copy(level = Level.FULL, paced = false, held = false))
     }
 
     /// Another radar's sentence named this one ("y otro a 600"): it was heard, so the pacing upgrade is spent.
