@@ -127,10 +127,11 @@ class StretchTracker() {
             if (pathUnknown) {
                 val entry = state.entryCoordinate
                 pathMetres = if (line != null && progress != null && entry != null) {
-                    // A mid-road join already covered part of the section. A pre-gate approach projects to zero.
-                    val at = line.project(entry).alongMetres
-                    val entryProgress = if (forward) at else line.length - at
-                    if (entryProgress > 0.0) max(0.0, progress - entryProgress)
+                    // A pre-gate approach can project onto a later leg of a winding road.
+                    val projection = line.project(entry)
+                    val entryProgress = if (forward) projection.alongMetres else line.length - projection.alongMetres
+                    val onLine = projection.lateralMetres <= RoadApproach.lateralLimit(Thresholds.stretchPolylineLossMaxAccuracyM)
+                    if (onLine && entryProgress > 0.0) max(0.0, progress - entryProgress)
                     else Geo.distance(entry, state.entryGate) + progress
                 } else {
                     entry?.let { Geo.distance(it, fix.coordinate) } ?: along

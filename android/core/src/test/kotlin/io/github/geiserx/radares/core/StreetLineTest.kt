@@ -102,24 +102,37 @@ class StreetLineTest {
         assertEquals(0.0, resumed.ledger.entries.single().farthestMetres, 0.01)
     }
 
+    private fun assertSilentCleanup(event: AlertEvent, id: String) {
+        assertEquals(AlertEvent.Kind.Passed, event.kind)
+        assertEquals(id, event.radar?.passId)
+        assertEquals(listOf(id), event.notificationIds)
+        assertNull(event.phrase)
+        assertEquals(DrivePhase.WATCHING, event.content.phase)
+    }
+
     @Test
-    fun addingStreetGeometryKeepsTheOriginalWarningAndCooldown() {
+    fun addingStreetGeometryBeforeArrivalClosesThePassAndKeepsTheCooldown() {
         val point = feed(null).all.first()
         val engine = engine(RadarStore(listOf(point)))
-        val fixes = straightFixes(point.start, 0.0, 20.0, 300.0, 0.0)
+        val fixes = straightFixes(point.start, 0.0, 20.0, 320.0, 100.0)
         val warning = fixes.take(3).flatMap(engine::ingest).single()
         assertEquals(AlertEvent.Kind.Warn(Level.FULL), warning.kind)
+        assertEquals(260.0, warning.distance!!, 0.01)
         val original = engine.ledger.entries.single()
         val street = feed()
-        assertTrue(engine.replace(street).isEmpty())
+        assertSilentCleanup(engine.replace(street).single(), point.id)
         val migrated = engine.ledger.entries.single()
         assertEquals("street:mayor", migrated.id)
         assertEquals(original.firedAt, migrated.firedAt)
-        assertTrue(engine.ingest(makeFix(north, t0.plusSeconds(80))).isEmpty())
+        assertEquals(fixes[2].timestamp, migrated.passedAt)
+        assertTrue(fixes.drop(3).flatMap(engine::ingest).isEmpty())
 
         // The process can also die before the refreshed ledger reaches disk.
         val resumed = AlertEngine(street, PassLedger(listOf(original)))
-        assertTrue(resumed.ingest(makeFix(north, t0.plusSeconds(80))).isEmpty())
+        assertSilentCleanup(resumed.ingest(fixes[3]).single(), point.id)
+        assertEquals(fixes[3].timestamp, resumed.ledger.entries.single().passedAt)
+        assertTrue(fixes.drop(4).flatMap(resumed::ingest).isEmpty())
+
         val closed = original.copy(passedAt = t0.plusSeconds(15))
         val cooling = AlertEngine(RadarStore(listOf(point)), PassLedger(listOf(closed)))
         assertTrue(cooling.replace(street).isEmpty())
@@ -128,18 +141,67 @@ class StreetLineTest {
     }
 
     @Test
-    fun mergingTwoWarnedPointsKeepsBothTagsAndDoesNotUpgradeAnAlreadySpokenStreet() {
+    fun mergingOnTheStreetCleansBothTagsAndKeepsTheSpokenPassOpen() {
         val ledger = PassLedger(listOf(
             PassLedger.Entry("a", t0),
             PassLedger.Entry("b", t0.plusSeconds(1), Level.VISUAL, paced = true),
         ))
-        val engine = AlertEngine(feed(null), ledger)
+        val engine = AlertEngine(feed(), ledger)
+        val cleanup = engine.ingest(makeFix(north, t0.plusSeconds(60)))
+        assertEquals(2, cleanup.size)
+        assertSilentCleanup(cleanup[0], "a")
+        assertSilentCleanup(cleanup[1], "b")
+        val migrated = engine.ledger.entries.single()
+        assertEquals(Level.FULL, migrated.level)
+        assertNull(migrated.passedAt)
+        val exit = (61L..63L).flatMap { engine.ingest(makeFix(at(40.01, -3.001), t0.plusSeconds(it))) }.single()
+        assertEquals(DrivePhase.PASSED, exit.content.phase)
+        assertFalse(exit.notificationIds.any { it == "a" || it == "b" })
+    }
+
+    private fun assertStreetStillWarns(entry: PassLedger.Entry) {
+        val engine = AlertEngine(feed(null), PassLedger(listOf(entry)))
+        val cleanup = engine.replace(feed())
+        if (entry.hidden) assertTrue(cleanup.isEmpty()) else assertSilentCleanup(cleanup.single(), entry.id)
+        assertTrue(engine.ledger.entries.isEmpty())
+        val warning = engine.ingest(makeFix(north, t0.plusSeconds(10))).single()
+        assertEquals(AlertEvent.Kind.Warn(Level.FULL), warning.kind)
+        assertNotNull(warning.phrase)
+        assertEquals(listOf("street:mayor"), warning.notificationIds)
+    }
+
+    @Test
+    fun heldPointDoesNotConsumeTheStreetWarning() =
+        assertStreetStillWarns(PassLedger.Entry("a", t0, Level.VISUAL, held = true))
+
+    @Test
+    fun hiddenPointDoesNotConsumeTheStreetWarning() =
+        assertStreetStillWarns(PassLedger.Entry("a", t0, Level.VISUAL, hidden = true, opposite = true))
+
+    @Test
+    fun oppositePointDoesNotConsumeTheStreetWarning() =
+        assertStreetStillWarns(PassLedger.Entry("a", t0, Level.VISUAL, opposite = true))
+
+    @Test
+    fun pacedPointDoesNotConsumeTheStreetWarning() =
+        assertStreetStillWarns(PassLedger.Entry("a", t0, Level.VISUAL, paced = true))
+
+    @Test
+    fun removingStreetGeometryClosesTheNotificationAndCoolsEveryRetainedCircle() {
+        val engine = engine()
+        val warning = engine.ingest(makeFix(north, t0)).single()
+        assertNotNull(warning.phrase)
+        val circles = feed("[]")
+        assertSilentCleanup(engine.replace(circles).single(), "street:mayor")
+        assertEquals(setOf("a", "b"), engine.ledger.entries.map { it.id }.toSet())
+        for (entry in engine.ledger.entries) {
+            assertEquals(t0, entry.firedAt)
+            assertEquals(t0, entry.passedAt)
+        }
+        val approach = straightFixes(circles.all.first().start, 0.0, 20.0, 320.0, 200.0, start = t0.plusSeconds(60))
+        assertTrue(approach.flatMap(engine::ingest).isEmpty())
         assertTrue(engine.replace(feed()).isEmpty())
-        assertEquals(Level.FULL, engine.ledger.entries.single().level)
-        assertTrue(engine.ingest(makeFix(north, t0.plusSeconds(60))).isEmpty())
-        val cleanup = engine.replace(RadarStore(emptyList())).single()
-        assertEquals(AlertEvent.Kind.Passed, cleanup.kind)
-        assertEquals(listOf("a", "b"), cleanup.notificationIds)
+        assertTrue(engine.ingest(makeFix(north, t0.plusSeconds(100))).isEmpty())
     }
 
     @Test

@@ -6,7 +6,6 @@
 package io.github.geiserx.radares.core.engine
 
 import io.github.geiserx.radares.core.Thresholds
-import io.github.geiserx.radares.core.feed.RadarStore
 import io.github.geiserx.radares.core.secondsSince
 import java.time.Instant
 
@@ -23,17 +22,22 @@ class PassTracker(ledger: PassLedger) {
         private set
     private val armed = mutableSetOf<String>()
 
-    /// A refreshed feed can give several previously independent points the same street key.
-    /// Keep open warnings ahead of cooldowns and never downgrade a spoken warning to a paced one.
-    internal fun reconcileStreetKeys(store: RadarStore) {
-        val grouped = ledger.entries.groupBy { store.radar(it.id)?.passId ?: it.id }
-        ledger = ledger.copy(entries = grouped.map { (id, entries) ->
-            if (entries.size == 1) return@map entries.single().copy(id = id)
-            val open = entries.filter { it.passedAt == null && !it.hidden }
-            val keep = open.filter { it.level == Level.FULL }.maxByOrNull { it.firedAt }
-                ?: open.maxByOrNull { it.firedAt } ?: entries.maxBy { it.firedAt }
-            keep.copy(id = id, notificationIds = open.flatMap { it.notificationIds }.distinct())
-        })
+    /// A feed can group circles into a street or split it back into circles. A held, paced or opposite
+    /// warning is still owed. An unflagged visual may have been named in another warning's sentence.
+    internal fun move(entry: PassLedger.Entry, ids: List<String>, close: Boolean, now: Instant) {
+        armed.remove(entry.id)
+        ledger = ledger.remove(entry.id)
+        if (entry.held || entry.hidden || entry.paced || entry.opposite || entry.cooldownOver(now)) return
+
+        val passedAt = entry.passedAt ?: if (close) now else null
+        for (id in ids) {
+            // When several circles merge, prefer an open pass, then the newest cooldown.
+            val known = ledger.entry(id)
+            if (known != null && !known.cooldownOver(now)) {
+                if (known.passedAt == null || (passedAt != null && known.firedAt >= entry.firedAt)) continue
+            }
+            ledger = ledger.upsert(entry.copy(id = id, passedAt = passedAt, notificationIds = emptyList()))
+        }
     }
 
     internal fun notificationIds(id: String) = ledger.entry(id)?.notificationIds ?: listOf(id)

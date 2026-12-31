@@ -576,6 +576,68 @@ final class StreetLineTests: XCTestCase {
         }
     }
 
+    // MARK: - A warned street loses its polylines
+
+    /// A street with circles 300 m and 550 m along it, with and without its polyline, and a drive along it.
+    private func streetAndItsCircles() throws -> (street: RadarStore, circles: RadarStore, fixes: [Fix]) {
+        let line = eastStreet()
+        func store(lines: [String]?) throws -> RadarStore {
+            try RadarStore.load(geojson: buildGeoJSON(features: [
+                announcedFeature(id: "l-0", at: line.coordinate(atAlong: 300), street: "murcia-mayor", lines: lines),
+                announcedFeature(id: "l-1", at: line.coordinate(atAlong: 550), street: "murcia-mayor")
+            ]))
+        }
+        return (try store(lines: [Polyline.encode(line.vertices)]), try store(lines: nil), fixesAlong(line, speed: 14, startTime: validDay))
+    }
+
+    /// The refresh keeps the circles and drops `lines`: the street's notification comes down in silence, and neither
+    /// circle warns inside the cooldown.
+    func testAWarnedStreetThatLosesItsLinesDoesNotWarnAgainPerCircle() throws {
+        let (street, circles, fixes) = try streetAndItsCircles()
+        // Positive control: on this drive the circles do warn when nothing was said before.
+        let fresh = engine(circles)
+        XCTAssertFalse(fixes.flatMap { fresh.ingest($0) }.filter(isWarn).isEmpty)
+
+        let engine = engine(street)
+        XCTAssertEqual(engine.ingest(fixes[0]).map(\.kind), [.warn(.full)])
+        let closed = engine.replace(store: circles, roads: nil)
+        XCTAssertEqual(closed.map(\.kind), [.passed])
+        XCTAssertEqual(closed.first?.radar?.passId, "street:murcia-mayor", "the id its notification was posted with")
+        XCTAssertNil(closed.first?.phrase)
+        XCTAssertEqual(closed.first?.content.phase, .watching, "no \"Radar superado\"")
+        XCTAssertNotEqual(engine.snapshot.content.phase, .passed)
+        XCTAssertEqual(Set(engine.ledger.entries.map(\.id)), ["l-0", "l-1"])
+        XCTAssertTrue(engine.ledger.entries.allSatisfy { $0.passedAt != nil && $0.firedAt == validDay }, "closed, the cooldown runs from the warning")
+
+        XCTAssertEqual(fixes.dropFirst().flatMap { engine.ingest($0) }.map(\.kind), [], "no second warning, no pass")
+
+        // The polylines come back: still one warning.
+        XCTAssertTrue(engine.replace(store: street, roads: nil).isEmpty)
+        XCTAssertEqual(engine.ledger.entries.map(\.id), ["street:murcia-mayor"])
+        let back = makeFix(origin, t: fixes.last!.timestamp.addingTimeInterval(60), speed: 14, course: 90)
+        XCTAssertTrue(engine.ingest(back).isEmpty)
+    }
+
+    /// The street was already passed when the refresh came: nothing to take down, the cooldown still holds.
+    func testAPassedStreetThatLosesItsLinesKeepsItsCooldown() throws {
+        let (street, circles, fixes) = try streetAndItsCircles()
+        let passedAt = validDay.addingTimeInterval(-60)
+        let passed = PassLedger(entries: [PassLedger.Entry(id: "street:murcia-mayor", firedAt: validDay.addingTimeInterval(-90), passedAt: passedAt)])
+        let engine = engine(street, ledger: passed)
+        XCTAssertTrue(engine.replace(store: circles, roads: nil).isEmpty)
+        XCTAssertEqual(engine.ledger.entries.map(\.passedAt), [passedAt, passedAt])
+        XCTAssertEqual(fixes.flatMap { engine.ingest($0) }.map(\.kind), [])
+    }
+
+    /// A street only shown so far (the pacing gap) was never heard: its circles still get their sentence.
+    func testAPacedStreetThatLosesItsLinesIsStillSpoken() throws {
+        let (street, circles, fixes) = try streetAndItsCircles()
+        let paced = PassLedger(entries: [PassLedger.Entry(id: "street:murcia-mayor", firedAt: validDay.addingTimeInterval(-5), level: .visual, paced: true)])
+        let engine = engine(street, ledger: paced)
+        XCTAssertEqual(engine.replace(store: circles, roads: nil).map(\.kind), [.passed])
+        XCTAssertTrue(fixes.flatMap { engine.ingest($0) }.contains { isWarn($0) && $0.phrase != nil })
+    }
+
     // MARK: - A mid-road join restored after a relaunch
 
     /// Joined 1 km past the gate, relaunched 80 s and 2 km later: 90 km/h, not the 180 of counting the way from the

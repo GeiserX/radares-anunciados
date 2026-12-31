@@ -103,7 +103,7 @@ public final class AlertEngine {
     /// approach histories stay, so nothing is said twice. A fired radar the new feed no longer has is
     /// closed here, because no later fix can see it pass: its `.passed` event is returned, with no sentence and no
     /// "Radar superado" card, so the surfaces take its notification down. So is one the new feed made part of an
-    /// announced street (`moveToStreets`).
+    /// announced street (`moveToStreets`), and a street the new feed has only the circles of (`moveToCircles`).
     public func replace(store: RadarStore, roads: RoadGeometry?) -> [AlertEvent] {
         let old = self.store
         self.store = store
@@ -120,7 +120,18 @@ public final class AlertEngine {
             guard !passes.isHidden(id), let radar = old.radar(forPassKey: id, on: t) else { continue }
             events.append(AlertEvent(kind: .passed, radar: radar, content: .watching(at: t, locale: locale)))
         }
+        moveToCircles(from: old, now: t)
         return events
+    }
+
+    /// The reverse of `moveToStreets`: a refresh kept circles of a warned street but not its polylines, so they go by
+    /// their own ids again. The street's cooldown moves to them, closed, so they do not repeat its warning.
+    private func moveToCircles(from old: RadarStore, now t: Date) {
+        for entry in passes.ledger.entries {
+            let circles = old.all.filter { $0.id != entry.id && $0.passId == entry.id && store.radar(id: $0.id)?.streetLines.isEmpty == true }
+            guard !circles.isEmpty else { continue }
+            passes.split(entry.id, to: circles.map(\.id), keepingKey: store.radar(forPassKey: entry.id, on: t) != nil, now: t)
+        }
     }
 
     /// Radars warned about one by one that are circles of an announced street now, because the feed has its polylines:

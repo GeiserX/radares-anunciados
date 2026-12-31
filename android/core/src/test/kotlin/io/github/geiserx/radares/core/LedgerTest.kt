@@ -219,6 +219,19 @@ class LedgerTest {
         assertEquals(72.0, restored.snapshot.stretch!!.avgKmh!!, 0.01)
     }
 
+    @Test
+    fun aRestoredApproachNearALaterLegStillCountsTheDistanceBeforeTheGate() {
+        val start = at(41.0, -1.0)
+        fun xy(east: Int, north: Int) = Geo.destination(Geo.destination(start, 0.0, north.toDouble()), 90.0, east.toDouble())
+        val line = Polyline(listOf(start, xy(0, 2000), xy(2000, 2000), xy(2000, -1000), xy(200, -1000), xy(200, 4000)))
+        val section = makeRadar(kind = Kind.STRETCH, role = Role.AVERAGE_SPEED_SECTION, start = start, end = line.vertices.last())
+        val roads = RoadGeometry(mapOf(section.id to line), emptyMap(), 5)
+        val state = DriveSnapshot.StretchState(section, t0, start, entryCoordinate = xy(0, -400))
+        val restored = AlertEngine(RadarStore(listOf(section)), PassLedger(stretch = state), roads)
+        restored.ingest(makeFix(xy(0, 900), t0.plusSeconds(65), 20.0))
+        assertEquals(72.0, restored.snapshot.stretch!!.avgKmh!!, 0.01)
+    }
+
     /// A relaunch inside an average-speed section estimates the path before the relaunch from the entry position.
     @Test
     fun aRelaunchInsideASectionKeepsTheAverage() {

@@ -25,6 +25,8 @@ class RadarStore(radars: List<Radar>) {
     private val streets = all.filter { it.hasStreetLines }.groupBy { it.passId }
     private val streetIndex = LineIndex(streets.mapValues { it.value.first().streetLines })
 
+    internal fun streetMembers(passId: String): List<Radar> = streets[passId].orEmpty()
+
     internal fun passRadar(id: String, at: Instant): Radar? {
         val street = streets[id] ?: return radar(id)
         return street.firstOrNull { it.isAlertable(at) } ?: street.first()

@@ -111,6 +111,21 @@ public struct PassTracker: Sendable {
         ledger.upsert(entry)
     }
 
+    /// The reverse of `move`: circles of the street `key` go by their own ids again, each with a closed copy of its entry.
+    /// As in `move`, a fire the driver never heard is not copied: a circle warns on its own. The street's entry goes
+    /// unless the feed still has the street (`keepingKey`): nothing would measure how far the car is from it any more.
+    public mutating func split(_ key: String, to ids: [String], keepingKey: Bool, now: Date) {
+        guard var entry = ledger.entry(for: key) else { return }
+        if !keepingKey { ledger.remove(id: key) }
+        guard entry.held != true, entry.paced != true, entry.opposite != true, !entry.cooldownOver(now: now) else { return }
+        entry.passedAt = entry.passedAt ?? now
+        for id in ids where ledger.entry(for: id)?.cooldownOver(now: now) ?? true {
+            armed.remove(id)
+            entry.id = id
+            ledger.upsert(entry)
+        }
+    }
+
     /// True when the radar fired hidden on this pass.
     public func isHidden(_ id: String) -> Bool {
         ledger.entry(for: id)?.hidden == true

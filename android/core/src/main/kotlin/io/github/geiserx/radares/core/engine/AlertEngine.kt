@@ -68,8 +68,6 @@ class AlertEngine(
     )
 
     init {
-        // The feed may have gained street geometry since the last ledger write.
-        passes.reconcileStreetKeys(store)
         // The stretch the previous process was inside, while its pass is still open (design 2.5, relaunch).
         val resumed = ledger.stretch?.let { state -> if (ledger.entry(state.radar.id)?.passedAt == null) state else null }
         stretches = StretchTracker(resumed)
@@ -107,27 +105,46 @@ class AlertEngine(
         if (store === this.store && roads === this.roads) return emptyList()
         val old = this.store
         this.store = store
-        if (store !== old) {
-            passes.reconcileStreetKeys(store)
-            passing.keys.retainAll(passes.firedIds.toSet())
-        }
         if (roads !== this.roads) {
             roadHistories.clear()
             offRoadRuns.clear()
             sinceRoadMatch.clear()
             this.roads = roads
         }
-        val t = recentFixes.lastOrNull()?.timestamp ?: now()
-        val events = mutableListOf<AlertEvent>()
-        for (id in passes.firedIds) {
+        val t = previousFix?.timestamp ?: now()
+        val events = moveToStreets(previousFix, t)
+        for (entry in passes.ledger.entries) {
+            val id = entry.id
             if (store.passRadar(id, t) != null || stretches.inside?.radar?.id == id) continue
-            passes.markPassed(id, t)
+            // Optional lines disappeared. Even a street already in cooldown can return as several points.
+            val circles = old.streetMembers(id).mapNotNull { member ->
+                store.radar(member.id)?.takeIf { it.kind == Kind.MOBILE_ANNOUNCED && it.passId == it.id }?.id
+            }
+            if (circles.isNotEmpty()) passes.move(entry, circles, close = true, now = t)
+            else passes.markPassed(id, t)
             passing.remove(id)
             streetMisses.remove(id)
-            if (passes.isHidden(id)) continue
+            if (entry.passedAt != null || entry.hidden) continue
             val radar = old.passRadar(id, t) ?: continue
             events.add(AlertEvent(AlertEvent.Kind.Passed, radar, content = DriveContent.watching(t, locale),
-                notificationIds = passes.notificationIds(id)))
+                notificationIds = entry.notificationIds))
+        }
+        return events
+    }
+
+    /// Retire point notifications under their original tags. Only a car already on the street can leave it.
+    private fun moveToStreets(fix: Fix?, t: Instant): MutableList<AlertEvent> {
+        val events = mutableListOf<AlertEvent>()
+        for (entry in passes.ledger.entries) {
+            val radar = store.radar(entry.id) ?: continue
+            if (radar.passId == entry.id) continue
+            val onStreet = fix != null && RoadApproach.minLateral(radar.streetLines, fix.coordinate) <=
+                RoadApproach.lateralLimit(fix.horizontalAccuracy)
+            passes.move(entry, listOf(radar.passId), close = !onStreet, now = t)
+            passing.remove(entry.id)
+            if (entry.passedAt != null || entry.hidden) continue
+            events.add(AlertEvent(AlertEvent.Kind.Passed, radar.copy(streetLines = emptyList()),
+                content = DriveContent.watching(t, locale), notificationIds = entry.notificationIds))
         }
         return events
     }
@@ -140,7 +157,8 @@ class AlertEngine(
 
     fun ingest(fix: Fix): List<AlertEvent> {
         val t = fix.timestamp
-        val events = mutableListOf<AlertEvent>()
+        // A restored ledger can predate the street geometry. The first fix decides whether the pass stays open.
+        val events = if (previousFix == null) moveToStreets(fix, t) else mutableListOf()
 
         val window = courseWindow(previousFix?.let { t.secondsSince(it.timestamp) })
         recentFixes.removeAll { t.secondsSince(it.timestamp) > window }
